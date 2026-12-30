@@ -2,7 +2,7 @@
 #
 # ┌─────────────────────────────────────────────────────────────────┐
 # │                                                                 │
-# │   ⚡  CF CONFIG SCANNER v1.2                                   │
+# │   ⚡  CF CONFIG SCANNER v1.3                                   │
 # │                                                                 │
 # │   Test VLESS/VMess proxy configs for latency + download speed   │
 # │                                                                 │
@@ -31,17 +31,23 @@
 
 import asyncio
 import argparse
+import atexit
 import base64
+import codecs
+import contextlib
 import copy
 import csv
 import glob as globmod
 import http.client
+import http.server
+import io
 import ipaddress
 import json
 import os
 import platform as _platform
 import random
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -49,20 +55,29 @@ import ssl
 import statistics
 import subprocess
 import sys
+import tempfile
+import threading
+import textwrap
 import time
+import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid as uuid_mod
+import warnings
 import zipfile
-from collections import defaultdict
+import zlib
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 
-VERSION = "1.2"
+VERSION = "1.3"
 SPEED_HOST = "speed.cloudflare.com"
 SPEED_PATH = "/__down"
-DEBUG_LOG = os.path.join("results", "debug.log")
+RESULTS_DIR = "results"
+DEBUG_LOG = os.path.join(RESULTS_DIR, "debug.log")
 LOG_MAX_BYTES = 5 * 1024 * 1024
 
 LATENCY_WORKERS = 50
@@ -78,16 +93,23 @@ CF_SUBNETS = [
     "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
     "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
     "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
-    "104.24.0.0/14", "172.64.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+]
+# Cloudflare published IPv6 ranges (https://www.cloudflare.com/ips-v6/).
+# Used to recognise Cloudflare addresses; far too large to scan.
+CF_SUBNETS_V6 = [
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+    "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
 ]
 
 CF_HTTPS_PORTS = [443, 8443, 2053, 2083, 2087, 2096]
+CF_HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095]
 
 CLEAN_MODES = {
     "quick":  {"label": "Quick",  "sample": 1, "workers": 500,  "validate": False,
-               "ports": [443], "desc": "1 random IP per /24 (~4K IPs, ~30s)"},
+               "ports": [443], "desc": "1 random IP per /24 (~6K IPs, ~30s)"},
     "normal": {"label": "Normal", "sample": 3, "workers": 500,  "validate": True,
-               "ports": [443], "desc": "3 IPs per /24 + CF verify (~12K IPs, ~2 min)"},
+               "ports": [443], "desc": "3 IPs per /24 + CF verify (~18K IPs, ~2 min)"},
     "full":   {"label": "Full",   "sample": 0, "workers": 1000, "validate": True,
                "ports": [443], "desc": "All IPs + CF verify (~1.5M IPs, 20+ min)"},
     "mega":   {"label": "Mega",   "sample": 0, "workers": 1500, "validate": True,
@@ -103,36 +125,24 @@ XRAY_BASE_PORT = 10900
 XRAY_CONNECT_TIMEOUT = 8.0
 XRAY_QUICK_TIMEOUT = 10.0
 XRAY_QUICK_SIZE = 100_000
-XRAY_SPEED_TIMEOUT = 20.0
-XRAY_SPEED_SIZE = 5_000_000
-XRAY_PROFILES_DIR = os.path.join(XRAY_HOME, "profiles")
-RESULTS_DIR = "results"
 
 _CF_PREFLIGHT_IPS = ["104.16.128.1", "198.41.192.1", "172.67.128.1"]
 
 
 def _generate_random_cf_ips(count: int = 100) -> List[str]:
-    """Pick *count* random IPs, one per /24, spread across all CF ranges."""
+    """Pick up to *count* random IPs, one per /24, spread across all CF ranges."""
     blocks = []
     for sub in CF_SUBNETS:
-        try:
-            net = ipaddress.IPv4Network(sub.strip(), strict=False)
-            if net.prefixlen <= 24:
-                blocks.extend(net.subnets(new_prefix=24))
-            else:
-                blocks.append(net)
-        except (ValueError, TypeError):
-            continue
+        net = ipaddress.IPv4Network(sub)
+        first = int(net.network_address)
+        blocks.extend(range(first, first + net.num_addresses, 256))
     random.shuffle(blocks)
-    ips: List[str] = []
-    for blk in blocks[:count]:
-        hosts = list(blk.hosts())
-        ips.append(str(random.choice(hosts)))
-    return ips
+    return [str(ipaddress.IPv4Address(b + random.randint(1, 254)))
+            for b in blocks[:count]]
 
 
 CF_TEST_IPS = _generate_random_cf_ips(6666)
-_CF_NETS = [ipaddress.IPv4Network(s, strict=False) for s in CF_SUBNETS]
+_CF_NETS = [ipaddress.ip_network(s) for s in CF_SUBNETS + CF_SUBNETS_V6]
 
 
 def _is_cf_address(addr: str) -> bool:
@@ -149,13 +159,10 @@ def _resolve_is_cf(addr: str) -> bool:
     if _is_cf_address(addr):
         return True
     try:
-        infos = socket.getaddrinfo(addr, None, socket.AF_INET, socket.SOCK_STREAM)
-        for _, _, _, _, (ip_str, _) in infos:
-            if _is_cf_address(ip_str):
-                return True
-    except (socket.gaierror, OSError):
-        pass
-    return False
+        infos = socket.getaddrinfo(addr, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        return any(_is_cf_address(info[4][0]) for info in infos)
+    except (OSError, ValueError):  # ValueError covers names IDNA cannot encode
+        return False
 
 
 XRAY_FRAG_PRESETS = {
@@ -185,7 +192,7 @@ XRAY_CONFIG_TEMPLATE = {
     "inbounds": [{
         "tag": "socks", "port": XRAY_BASE_PORT, "listen": "127.0.0.1",
         "protocol": "socks",
-        "settings": {"auth": "noauth", "udp": False},
+        "settings": {"auth": "noauth", "udp": True},
     }],
     "outbounds": [{
         "tag": "proxy", "protocol": "vless",
@@ -202,15 +209,24 @@ DEPLOY_XRAY_CONFIG_DIR = "/usr/local/etc/xray"
 DEPLOY_XRAY_SHARE = "/usr/local/share/xray"
 DEPLOY_XRAY_SERVICE = "/etc/systemd/system/xray.service"
 DEPLOY_XRAY_BACKUP_DIR = "/usr/local/etc/xray/backups"
+DEPLOY_MARKER = "/usr/local/etc/xray/.cfray"
+DEPLOY_REALITY_DEST = "www.google.com"
+# Clients must not reach these through the server. Written out, so that no geoip.dat is needed.
+DEPLOY_PRIVATE_NETS = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3",
+    "::/127", "fc00::/7", "fe80::/10", "ff00::/8",
+]
 
 DEPLOY_SYSTEMD_UNIT = """\
+# Managed by cfray
 [Unit]
 Description=Xray Service
 After=network.target nss-lookup.target
 
 [Service]
 User=root
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json
@@ -226,7 +242,6 @@ PRESETS = {
     "quick": {
         "label": "Quick",
         "desc": "Latency sort -> 1MB top 100 -> 5MB top 20",
-        "dynamic": True,
         "latency_cut": 50,
         "round_sizes": [1_000_000, 5_000_000],
         "round_pcts": [100, 20],
@@ -238,7 +253,6 @@ PRESETS = {
     "normal": {
         "label": "Normal",
         "desc": "Latency sort -> 1MB top 200 -> 5MB top 50 -> 20MB top 20",
-        "dynamic": True,
         "latency_cut": 40,
         "round_sizes": [1_000_000, 5_000_000, 20_000_000],
         "round_pcts": [100, 25, 10],
@@ -250,7 +264,6 @@ PRESETS = {
     "thorough": {
         "label": "Thorough",
         "desc": "Deep funnel: 5MB / 25MB / 50MB",
-        "dynamic": True,
         "latency_cut": 15,
         "round_sizes": [5_000_000, 25_000_000, 50_000_000],
         "round_pcts": [100, 25, 10],
@@ -284,92 +297,83 @@ class A:
     SHOW = "\033[?25h"
 
 
-_ansi_re = re.compile(r"\033\[[^m]*m")
+_ansi_re = re.compile(r"\033\[[0-9;?]*[ -/]*[@-~]")
+_ctrl_re = re.compile(
+    r"\033\][^\007\033]*(?:\007|\033\\)?|\033\[[0-9;?]*[ -/]*[@-~]|[\x00-\x1f\x7f-\x9f]")
+
+
+def _clean(s: str) -> str:
+    """Strip escape sequences and control characters from untrusted text.
+
+    Config names, domains and file names come from other people; printed raw
+    they could move the cursor, clear the screen or change the window title."""
+    return _ctrl_re.sub("", s)
 
 
 def _dbg(msg: str):
     """Append a debug line to results/debug.log with rotation."""
     try:
-        os.makedirs("results", exist_ok=True)
-        if os.path.exists(DEBUG_LOG):
-            try:
-                sz = os.path.getsize(DEBUG_LOG)
-                if sz > LOG_MAX_BYTES:
-                    bak = DEBUG_LOG + ".1"
-                    if os.path.exists(bak):
-                        os.remove(bak)
-                    os.rename(DEBUG_LOG, bak)
-            except Exception:
-                pass
-        with open(DEBUG_LOG, "a", encoding="utf-8") as f:
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+        if os.path.exists(DEBUG_LOG) and os.path.getsize(DEBUG_LOG) > LOG_MAX_BYTES:
+            os.replace(DEBUG_LOG, DEBUG_LOG + ".1")
+        with open(DEBUG_LOG, "a", encoding="utf-8", errors="replace") as f:
             f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
     except Exception:
         pass
 
 
 def _char_width(c: str) -> int:
-    """Return terminal column width of a single character (1 or 2)."""
-    o = ord(c)
-    # Common wide ranges: CJK, emojis, dingbats, symbols, etc.
-    if (
-        0x1100 <= o <= 0x115F      # Hangul Jamo
-        or 0x2329 <= o <= 0x232A   # angle brackets
-        or 0x2E80 <= o <= 0x303E   # CJK radicals / ideographic
-        or 0x3040 <= o <= 0x33BF   # Hiragana / Katakana / CJK compat
-        or 0x3400 <= o <= 0x4DBF   # CJK Unified Extension A
-        or 0x4E00 <= o <= 0xA4CF   # CJK Unified / Yi
-        or 0xA960 <= o <= 0xA97C   # Hangul Jamo Extended-A
-        or 0xAC00 <= o <= 0xD7A3   # Hangul Syllables
-        or 0xF900 <= o <= 0xFAFF   # CJK Compatibility Ideographs
-        or 0xFE10 <= o <= 0xFE6F   # CJK compat forms / small forms
-        or 0xFF01 <= o <= 0xFF60   # Fullwidth forms
-        or 0xFFE0 <= o <= 0xFFE6   # Fullwidth signs
-        or 0x1F000 <= o <= 0x1FAFF # Mahjong, Domino, Playing Cards, Emojis, Symbols
-        or 0x20000 <= o <= 0x2FA1F # CJK Unified Extension B-F
-        or 0x2600 <= o <= 0x27BF   # Misc symbols, Dingbats
-        or 0x2700 <= o <= 0x27BF   # Dingbats
-        or 0xFE00 <= o <= 0xFE0F   # Variation selectors (zero-width but paired with emoji)
-        or 0x200D == o             # ZWJ (zero-width joiner)
-        or 0x231A <= o <= 0x231B   # Watch, Hourglass
-        or 0x23E9 <= o <= 0x23F3   # Various symbols
-        or 0x23F8 <= o <= 0x23FA   # Various symbols
-        or 0x25AA <= o <= 0x25AB   # Small squares
-        or 0x25B6 == o or 0x25C0 == o  # Play buttons
-        or 0x25FB <= o <= 0x25FE   # Medium squares
-        or 0x2614 <= o <= 0x2615   # Umbrella, Hot beverage
-        or 0x2648 <= o <= 0x2653   # Zodiac signs
-        or 0x267F == o             # Wheelchair
-        or 0x2693 == o             # Anchor
-        or 0x26A1 == o             # High voltage (⚡)
-        or 0x26AA <= o <= 0x26AB   # Circles
-        or 0x26BD <= o <= 0x26BE   # Soccer, Baseball
-        or 0x26C4 <= o <= 0x26C5   # Snowman, Sun behind cloud
-        or 0x26D4 == o             # No entry
-        or 0x26EA == o             # Church
-        or 0x26F2 <= o <= 0x26F3   # Fountain, Golf
-        or 0x26F5 == o             # Sailboat
-        or 0x26FA == o             # Tent
-        or 0x26FD == o             # Fuel pump
-        or 0x2702 == o             # Scissors
-        or 0x2705 == o             # Check mark
-        or 0x2708 <= o <= 0x270D   # Various
-        or 0x270F == o             # Pencil
-        or 0x2753 <= o <= 0x2755   # Question marks (❓❔❕)
-        or 0x2757 == o             # Exclamation
-        or 0x2795 <= o <= 0x2797   # Plus, Minus, Divide
-        or 0x27B0 == o or 0x27BF == o  # Curly loop
-    ):
-        return 2
-    # Zero-width characters
-    if o in (0xFE0F, 0xFE0E, 0x200D, 0x200B, 0x200C, 0x200E, 0x200F):
+    """Return terminal column width of a single character (0, 1 or 2)."""
+    if ord(c) < 0x300:
+        return 1
+    if unicodedata.category(c) in ("Mn", "Me", "Cf"):
         return 0
-    return 1
+    return 2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
 
 
 def _vl(s: str) -> int:
     """Visible length of a string, accounting for ANSI codes and wide chars."""
-    clean = _ansi_re.sub("", s)
-    return sum(_char_width(c) for c in clean)
+    n = prev = 0
+    for c in _ansi_re.sub("", s):
+        if c == "\ufe0f" and prev == 1:  # emoji presentation: 1 -> 2 cells
+            n += 1
+            prev = 2
+            continue
+        w = _char_width(c)
+        n += w
+        if w:
+            prev = w
+    return n
+
+
+def _clip(s: str, width: int) -> str:
+    """Cut a string with ANSI colours to *width* cells, keeping colour codes."""
+    if width <= 0:
+        return ""
+    if _vl(s) <= width:
+        return s
+    out: List[str] = []
+    used = i = 0
+    while i < len(s):
+        m = _ansi_re.match(s, i)
+        if m:
+            out.append(m.group())
+            i = m.end()
+            continue
+        unit = s[i:i + 2] if s[i + 1:i + 2] == "\ufe0f" else s[i]  # emoji and its style mark
+        w = _vl(unit)
+        if used + w > width - 1:
+            break
+        out.append(unit)
+        used += w
+        i += len(unit)
+    return "".join(out) + A.RST + "…"
+
+
+def _fit(s: str, width: int) -> str:
+    """Clip or pad a string to exactly *width* cells."""
+    s = _clip(s, width)
+    return s + " " * max(0, width - _vl(s))
 
 
 def _w(text: str):
@@ -378,6 +382,16 @@ def _w(text: str):
 
 def _fl():
     sys.stdout.flush()
+
+
+def _draw_frame(lines: List[str], clear: bool = False):
+    """Draw a full screen without scrolling it and without leaving old rows."""
+    _, rows = term_size()
+    lines = lines[:rows]
+    _w((A.CLR if clear else "") + A.HIDE + A.HOME + "\n".join(lines))
+    if len(lines) < rows:
+        _w("\n\033[J")
+    _fl()
 
 
 def enable_ansi():
@@ -394,184 +408,234 @@ def enable_ansi():
             pass
 
 
+_ssl_contexts: Dict[tuple, ssl.SSLContext] = {}
+
+
+def _ssl_context(verify: bool, alpn: Tuple[str, ...] = ()) -> ssl.SSLContext:
+    """Shared TLS client context.
+
+    Building one loads the whole CA bundle (about 10 ms). Doing that per probe
+    blocked the event loop and made good IPs time out."""
+    key = (verify, alpn)
+    ctx = _ssl_contexts.get(key)
+    if ctx is None:
+        if verify:
+            ctx = ssl.create_default_context()
+        else:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        if alpn:
+            ctx.set_alpn_protocols(list(alpn))
+        _ssl_contexts[key] = ctx
+    return ctx
+
+
+def _read_text(path: str) -> str:
+    """Read a user-supplied text file in any common encoding (UTF-8, BOM, UTF-16)."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
+
+
 def term_size() -> Tuple[int, int]:
     try:
         c, r = os.get_terminal_size()
-        return max(c, 60), max(r, 20)
-    except Exception:
+        return max(c, 40), max(r, 12)
+    except (OSError, ValueError):
         return 80, 24
 
 
-def _read_key_blocking() -> str:
-    """Read a single key press (blocking). Returns key name."""
-    if sys.platform == "win32":
-        import msvcrt
-        try:
-            k = msvcrt.getch()
-        except OSError:
-            return "esc"
-        if k in (b"\x00", b"\xe0"):
-            try:
-                k2 = msvcrt.getch()
-            except OSError:
-                return ""
-            return {b"H": "up", b"P": "down", b"K": "left", b"M": "right"}.get(k2, "")
-        if k == b"\r":
-            return "enter"
-        if k == b"\x03":
-            return "ctrl-c"
-        if k == b"\x1b":
-            return "esc"
-        return k.decode("latin-1", errors="replace")
-    else:
-        import select as _sel
-        import termios, tty
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        try:
-            tty.setcbreak(fd)
-            ch = sys.stdin.read(1)
-            if ch == "\x1b":
-                rdy, _, _ = _sel.select([sys.stdin], [], [], 0.2)
-                if rdy:
-                    ch2 = sys.stdin.read(1)
-                    if ch2 == "[":
-                        rdy2, _, _ = _sel.select([sys.stdin], [], [], 0.2)
-                        if rdy2:
-                            ch3 = sys.stdin.read(1)
-                            return {"A": "up", "B": "down", "C": "right", "D": "left"}.get(ch3, "esc")
-                    return "esc"
-                return "esc"
-            if ch == "\r" or ch == "\n":
-                return "enter"
-            if ch == "\x03":
-                return "ctrl-c"
-            return ch
-        finally:
+_key_buf = ""
+_key_dec = codecs.getincrementaldecoder("utf-8")("replace")
+# "ESC [ [ A" is F1 on the Linux console
+_CSI_RE = re.compile(r"\x1b(?:\[\[.|\[[0-?]*[ -/]*[@-Z\\-~]|O.)")
+_CSI_KEYS = {
+    "A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end",
+    "1~": "home", "7~": "home", "4~": "end", "8~": "end",
+    "5~": "pageup", "6~": "pagedown",
+}
+
+
+@contextlib.contextmanager
+def _key_mode(fd: int, keep_isig: bool = False):
+    """No echo, no line buffering. Ctrl+C arrives as a byte unless keep_isig.
+
+    TCSADRAIN keeps type-ahead (the tty module's default would discard it)."""
+    import termios
+    old = termios.tcgetattr(fd)
+    new = termios.tcgetattr(fd)
+    new[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)
+    if not keep_isig:
+        new[3] &= ~termios.ISIG
+    new[6][termios.VMIN] = 1
+    new[6][termios.VTIME] = 0
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, new)
+        yield
+    finally:
+        with contextlib.suppress(termios.error):  # the terminal may be closed
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+@contextlib.contextmanager
+def _quiet_input():
+    """While a scan draws the screen: don't echo typed keys, keep Ctrl+C."""
+    if sys.platform == "win32" or not _is_tty():
+        yield
+        return
+    with _key_mode(sys.stdin.fileno(), keep_isig=True):
+        yield
+
+
+def _is_tty() -> bool:
+    """True when both stdin and stdout are a terminal."""
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except (AttributeError, ValueError):  # closed or missing stream
+        return False
+
+
+def _key_fill(fd: int, timeout: Optional[float]) -> bool:
+    """Read one byte into the key buffer. False on timeout.
+
+    One byte at a time, so text typed after the key stays in the terminal's
+    own queue for a following input()."""
+    import select
+    global _key_buf
+    if not select.select([fd], [], [], timeout)[0]:
+        return False
+    data = os.read(fd, 1)
+    if not data:
+        raise EOFError("stdin closed")
+    _key_buf += _key_dec.decode(data)
+    return True
+
+
+def _read_key_posix(timeout: Optional[float] = None) -> Optional[str]:
+    """One key name, or None on timeout. Unknown sequences return ''."""
+    global _key_buf
+    fd = sys.stdin.fileno()
+    with _key_mode(fd):
+        end = None if timeout is None else time.monotonic() + timeout
+        while not _key_buf:
+            left = None if end is None else max(0.0, end - time.monotonic())
+            if not _key_fill(fd, left):
+                return None
+        if _key_buf[0] == "\x1b":
+            while True:
+                m = _CSI_RE.match(_key_buf)
+                if m:
+                    _key_buf = _key_buf[m.end():]
+                    return _CSI_KEYS.get(m.group()[2:], "")
+                if _key_buf[1:] == "\x1b":  # Esc twice, or Alt+arrow
+                    _key_buf = "\x1b"
+                if len(_key_buf) > 1 and _key_buf[1] not in "[O":
+                    _key_buf = _key_buf[2:]  # Alt+key: ignore
+                    return ""
+                # A lone ESC may be the Esc key; after "ESC [" the rest will come
+                if len(_key_buf) > 32 or not _key_fill(fd, 0.2 if len(_key_buf) == 1 else 1.0):
+                    bare = len(_key_buf) == 1
+                    _key_buf = ""
+                    return "esc" if bare else ""
+        ch, _key_buf = _key_buf[0], _key_buf[1:]
+    return {"\r": "enter", "\n": "enter", "\x03": "ctrl-c"}.get(ch, ch.lower())
+
+
+def _read_key_windows() -> str:
+    import msvcrt
+    try:
+        k = msvcrt.getch()
+        if k in (b"\x00", b"\xe0"):
+            return {b"H": "up", b"P": "down", b"K": "left", b"M": "right",
+                    b"I": "pageup", b"Q": "pagedown", b"G": "home", b"O": "end",
+                    }.get(msvcrt.getch(), "")
+    except OSError:
+        return "esc"
+    if k == b"\r":
+        return "enter"
+    if k == b"\x03":
+        return "ctrl-c"
+    if k == b"\x1b":
+        return "esc"
+    return k.decode("latin-1", errors="replace").lower()
+
+
+def _read_key_blocking() -> str:
+    """Read a single key press (blocking). Returns key name (letters lowercase)."""
+    if sys.platform == "win32":
+        return _read_key_windows()
+    return _read_key_posix(None) or ""
 
 
 def _read_key_nb(timeout: float = 0.05) -> Optional[str]:
     """Non-blocking key read. Returns None if no key."""
-    if sys.platform == "win32":
-        import msvcrt
-        try:
-            if msvcrt.kbhit():
-                return _read_key_blocking()
-        except OSError:
-            pass
-        time.sleep(timeout)
-        return None
-    else:
-        import select
-        import termios, tty
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        try:
-            tty.setcbreak(fd)
-            rdy, _, _ = select.select([sys.stdin], [], [], timeout)
-            if rdy:
-                ch = sys.stdin.read(1)
-                if ch == "\x1b":
-                    # Wait for escape sequence bytes (longer timeout for SSH)
-                    rdy2, _, _ = select.select([sys.stdin], [], [], 0.2)
-                    if rdy2:
-                        ch2 = sys.stdin.read(1)
-                        if ch2 == "[":
-                            rdy3, _, _ = select.select([sys.stdin], [], [], 0.2)
-                            if rdy3:
-                                ch3 = sys.stdin.read(1)
-                                return {"A": "up", "B": "down", "C": "right", "D": "left"}.get(ch3, "")
-                        return ""
-                    return "esc"  # bare Esc key
-                if ch in ("\r", "\n"):
-                    return "enter"
-                if ch == "\x03":
-                    return "ctrl-c"
-                return ch
-            return None
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    if sys.platform != "win32":
+        return _read_key_posix(timeout)
+    import msvcrt
+    try:
+        if msvcrt.kbhit():
+            return _read_key_windows()
+    except OSError:
+        pass
+    time.sleep(timeout)
+    return None
 
 
 def _wait_any_key():
-    """Simple blocking wait for any keypress. More robust than _read_key_blocking for popups."""
-    if sys.platform == "win32":
-        import msvcrt
-        try:
-            msvcrt.getch()
-        except OSError:
-            pass
-    else:
-        import termios, tty
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        try:
-            tty.setraw(fd)
-            sys.stdin.read(1)
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    """Simple blocking wait for any keypress."""
+    _read_key_blocking()
+
+
+def _pause(msg: str = "Press any key to continue..."):
+    """Show a hint and wait for a key."""
+    _w(f"\n {A.DIM}{msg}{A.RST}\n")
+    _fl()
+    _wait_any_key()
+
+
+# A terminal in line mode silently cuts a pasted line at this many bytes.
+_TTY_LINE_MAX = 4095
+
+
+def _ask() -> str:
+    """input() for the wizards. Raises EOFError/KeyboardInterrupt/OSError on cancel."""
+    text = input()
+    if (sys.platform != "win32" and _is_tty()
+            and len(text.encode("utf-8", "replace")) >= _TTY_LINE_MAX):
+        _w(f" {A.RED}Too long to paste here ({_TTY_LINE_MAX} characters max). "
+           f"Save it to a file and load the file instead.{A.RST}\n")
+        _pause()
+        return ""
+    return text.strip()
 
 
 def _prompt_number(prompt: str, max_val: int) -> Optional[int]:
     """Show prompt, read a number from user. Returns None if cancelled."""
-    _w(A.SHOW)
-    _w(f"\n {prompt}")
+    _w(f"{A.SHOW}\n {prompt}")
     _fl()
     buf = ""
-    if sys.platform == "win32":
-        import msvcrt
+    try:
         while True:
-            try:
-                k = msvcrt.getch()
-            except OSError:
-                _w("\n")
-                return None
-            if k == b"\r":
+            key = _read_key_blocking()
+            if key == "enter":
                 break
-            if k == b"\x1b" or k == b"\x03":
-                _w("\n")
+            if key in ("esc", "ctrl-c"):
                 return None
-            if k == b"\x08" and buf:
-                buf = buf[:-1]
-                _w("\b \b")
-                _fl()
-                continue
-            ch = k.decode("latin-1", errors="replace")
-            if ch.isdigit():
-                buf += ch
-                _w(ch)
-                _fl()
-    else:
-        import termios, tty
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        try:
-            tty.setcbreak(fd)
-            while True:
-                ch = sys.stdin.read(1)
-                if ch in ("\r", "\n"):
-                    break
-                if ch == "\x1b" or ch == "\x03":
-                    _w("\n")
-                    return None
-                if ch == "\x7f" and buf:  # backspace
+            if key in ("\x7f", "\x08"):
+                if buf:
                     buf = buf[:-1]
                     _w("\b \b")
-                    _fl()
-                    continue
-                if ch.isdigit():
-                    buf += ch
-                    _w(ch)
-                    _fl()
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
-    _w(A.HIDE)
-    if buf and buf.isdigit():
-        n = int(buf)
-        if 1 <= n <= max_val:
-            return n
-    return None
+            elif len(key) == 1 and key in "0123456789" and len(buf) < 9:
+                buf += key
+                _w(key)
+            _fl()
+    finally:
+        _w(A.HIDE)
+    n = int(buf) if buf else 0
+    return n if 1 <= n <= max_val else None
 
 
 def _fmt_elapsed(secs: float) -> str:
@@ -587,6 +651,7 @@ class ConfigEntry:
     name: str = ""
     original_uri: str = ""
     ip: str = ""
+    port: int = 443  # port to test on (see _probe_port)
 
 
 @dataclass
@@ -596,14 +661,15 @@ class RoundCfg:
 
     @property
     def label(self) -> str:
-        if self.size >= 1_000_000:
-            return f"{self.size // 1_000_000}MB"
-        return f"{self.size // 1000}KB"
+        for unit, name in ((1_000_000, "MB"), (1000, "KB")):
+            if self.size >= unit:
+                return f"{round(self.size / unit, 1):g}{name}"
+        return f"{self.size}B"
 
 
 @dataclass
 class Result:
-    ip: str
+    ip: str  # endpoint label: "ip", or "ip:port" when the port is not 443
     domains: List[str] = field(default_factory=list)
     uris: List[str] = field(default_factory=list)
     tcp_ms: float = -1
@@ -621,6 +687,8 @@ class Result:
     jitter: float = 0.0
     loss: float = 0.0
     h2: bool = False
+    addr: str = ""  # bare IP address; "ip" itself when empty
+    port: int = 443
 
 
 class State:
@@ -650,16 +718,23 @@ class State:
         self.interrupted = False
         self.saved = False
         self.latency_cut_n = 0
+        self.unresolved: List[ConfigEntry] = []  # configs whose name has no IP
+        self.skip_download = False
         self.use_doh = False
-        self.export_client = ""
+        self.export_client = ""  # "" = both client profiles
+        self.export_tg = False
         self.notify_url = ""
         self.geo_tag = False
         self.measure_jitter = False
+        self.probe_h2 = False
+        self.export_files: List[str] = []  # written by the last do_export
+        self.export_errors: List[str] = []
+        self.notify_error = ""  # why the webhook alert was not sent
 
 
 @dataclass
 class XrayVariation:
-    """One test variation = specific SNI + fragment combo."""
+    """One test: an endpoint with one SNI, transport mode and fragment setting."""
     tag: str
     sni: str
     fragment: Optional[dict]
@@ -668,51 +743,61 @@ class XrayVariation:
     alive: bool = False
     connect_ms: float = -1
     ttfb_ms: float = -1
-    speed_mbps: float = -1
+    speed_mbps: float = -1  # stays -1 when only the tunnel was tested
     error: str = ""
     score: float = 0
     result_uri: str = ""
     native_tested: bool = False
-    colo: str = ""
-    country: str = ""
-    censorship_ok: bool = False
-    udp_ok: bool = False
+    censorship_ok: Optional[bool] = None  # None = not checked
+    udp_ok: Optional[bool] = None
+    address: str = ""
+    port: int = 443
+    net: str = ""
+    mode: str = ""
+
+    @property
+    def key(self) -> tuple:
+        """What makes a test different from another one."""
+        return (self.address, self.port, self.sni, self.net, self.mode,
+                json.dumps(self.fragment, sort_keys=True))
 
 
 class XrayTestState:
     """State for xray proxy testing progress."""
     def __init__(self):
         self.variations: List[XrayVariation] = []
-        self.phase = "init"
         self.phase_label = ""
+        self.message = ""  # result of the last export or webhook
         self.total = 0
         self.done_count = 0
-        self.alive_count = 0
-        self.dead_count = 0
         self.best_speed = 0.0
         self.start_time = 0.0
+        self.end_time = 0.0
         self.check_censorship = False
         self.check_udp = False
+        self.keep = 10  # rows for the extra checks (0 = all)
         self.finished = False
         self.interrupted = False
+        self.saved = False
+        self.exit_code = 0  # 130 or 143 after a signal
         self.source_uri = ""
         self.xray_bin = ""
-        self.export_error = ""
-        self.quick_passed = 0
-        # Pipeline stage tracking
-        self.pipeline_mode = False
-        self.pipeline_stage = 0
+        # In the result file names. The process ID keeps cfrays apart that start together
+        self.stamp = f"{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
+        # status: pending, active, done, failed, skipped, interrupted
         self.pipeline_stages = [
-            {"name": "ip_scan",    "label": "IP Scan",           "status": "pending"},
-            {"name": "base_test",  "label": "Base Connectivity",  "status": "pending"},
-            {"name": "expansion",  "label": "Expansion",          "status": "pending"},
+            {"name": "ip_scan",   "label": "IP Scan",           "status": "pending"},
+            {"name": "base_test", "label": "Base Connectivity", "status": "pending"},
+            {"name": "expansion", "label": "Expansion",         "status": "pending"},
         ]
         self.live_ips: List[Tuple[str, float]] = []
-        self.live_ip_ports: dict = {}  # {ip: [port1, port2, ...]}
+        self.live_ip_ports: Dict[str, List[int]] = {}
         self.working_ips: List[str] = []
-        self.preflight_is_cf: Optional[bool] = None
-        self.preflight_warning: str = ""
-        self.cf_origin_errors: int = 0
+        self.preflight_warning = ""
+
+    @property
+    def alive_count(self) -> int:
+        return sum(1 for v in self.variations if v.alive)
 
 
 @dataclass
@@ -720,40 +805,27 @@ class PipelineConfig:
     """Configuration for the progressive xray pipeline."""
     uri: str
     parsed: dict
-    sni_pool: List[str] = field(default_factory=list)
     frag_preset: str = "all"
-    transport_variants: List[str] = field(default_factory=list)
     max_stage2_ips: int = 120
     max_expansion: int = 1000
-    max_snis_per_ip: int = 20
-    configless: bool = False
-    base_uris: List[Tuple[str, dict]] = field(default_factory=list)
     custom_ips: List[str] = field(default_factory=list)
-    probe_ports: List[int] = field(default_factory=lambda: [443])
+    probe_ports: List[int] = field(default_factory=list)  # empty = the config's port
 
 
 class DeployState:
     """State for Xray server deployment (Linux only)."""
     def __init__(self):
-        self.source_uris: List[str] = []
-        self.parsed_configs: List[dict] = []
-        self.fresh_mode = False
-
-        self.server_config: dict = {}
-        self.client_uris: List[str] = []
-
-        self.server_ip = ""
-        self.listen_port = 443
-
+        self.parsed_configs: List[dict] = []  # from _deploy_prepare
+        self.server_ip = ""                   # IP or domain in the client links
+        self.own_ports: set = set()           # ports of the running server that gets replaced
+        self.certs: Dict[str, Tuple[str, str]] = {}  # TLS domain -> (cert, key)
         self.reality_private_key = ""
         self.reality_public_key = ""
         self.reality_short_id = ""
-        self.tls_cert_path = ""
-        self.tls_key_path = ""
-        self.tls_domain = ""
 
-        self.phase = "init"
-        self.steps_done: List[str] = []
+        self.server_config: dict = {}
+        self.client_uris: List[str] = []
+        self.backup = ""
         self.error = ""
 
 
@@ -772,73 +844,24 @@ class CFRateLimiter:
         self.count = 0
         self.window_start = 0.0
         self.blocked_until = 0.0
-        self._lock = asyncio.Lock()
+        self.label = ""  # State.phase_label while nobody waits
 
-    async def _wait_blocked(self, st: Optional["State"]):
-        """Wait out a 429 block period (called outside lock)."""
-        while time.monotonic() < self.blocked_until:
-            if st and st.interrupted:
-                return
-            left = int(self.blocked_until - time.monotonic())
-            if st:
-                st.phase_label = f"CF rate limit — resuming in {left}s"
+    async def acquire(self, st: State):
+        """Count a request; wait first while the limit is reached."""
+        while self.would_block() and not st.interrupted:
+            if not st.phase_label.startswith("Rate limit"):
+                self.label = st.phase_label
+            until = max(self.blocked_until, self.window_start + self.WINDOW
+                        if self.count >= self.BUDGET else 0.0)
+            st.phase_label = f"Rate limit reached, next request in {until - time.monotonic():.0f}s"
             await asyncio.sleep(1)
-
-    async def _wait_budget(self, wait_until: float, st: Optional["State"]):
-        """Wait for window reset when budget exhausted (called outside lock)."""
-        while time.monotonic() < wait_until:
-            if st and st.interrupted:
-                return
-            left = int(wait_until - time.monotonic())
-            if st:
-                st.phase_label = f"Rate limit ({self.count} reqs) — next window in {left}s"
-            await asyncio.sleep(1)
-
-    async def acquire(self, st: Optional["State"] = None):
-        """Wait if we're rate-limited, then count a request."""
-        # Wait out any 429 block first (outside lock so others can also wait)
-        if self.blocked_until > 0 and time.monotonic() < self.blocked_until:
-            _dbg(f"RATE: waiting {self.blocked_until - time.monotonic():.0f}s for CF window reset")
-            await self._wait_blocked(st)
-
-        await self._lock.acquire()
-        try:
-            # Re-check after acquiring lock
-            if self.blocked_until > 0 and time.monotonic() >= self.blocked_until:
-                self.count = 0
-                self.window_start = time.monotonic()
-                self.blocked_until = 0.0
-
-            now = time.monotonic()
-            if self.window_start == 0.0:
-                self.window_start = now
-
-            if now - self.window_start >= self.WINDOW:
-                self.count = 0
-                self.window_start = now
-
-            if self.count >= self.BUDGET:
-                remaining = self.WINDOW - (now - self.window_start)
-                if remaining > 0:
-                    _dbg(f"RATE: budget exhausted ({self.count} reqs), waiting {remaining:.0f}s")
-                    wait_until = self.window_start + self.WINDOW
-                    saved_window = self.window_start
-                    self._lock.release()
-                    try:
-                        await self._wait_budget(wait_until, st)
-                    finally:
-                        await self._lock.acquire()
-                    # Only reset if no other coroutine already did
-                    if self.window_start == saved_window:
-                        self.count = 0
-                        self.window_start = time.monotonic()
-                else:
-                    self.count = 0
-                    self.window_start = time.monotonic()
-
-            self.count += 1
-        finally:
-            self._lock.release()
+            st.phase_label = self.label
+        now = time.monotonic()
+        if not self.window_start or self.blocked_until or now - self.window_start >= self.WINDOW:
+            self.count = 0  # new window
+            self.window_start = now
+            self.blocked_until = 0.0
+        self.count += 1
 
     def would_block(self) -> bool:
         """Check if speed.cloudflare.com is currently rate-limited."""
@@ -863,87 +886,82 @@ class CFRateLimiter:
 
 def build_dynamic_rounds(mode: str, alive_count: int) -> List[RoundCfg]:
     """Build round configs dynamically based on mode and alive IP count."""
-    preset = PRESETS.get(mode, PRESETS["normal"])
-
-    if not preset.get("dynamic"):
-        return [RoundCfg(1_000_000, alive_count)]
-
-    sizes = preset["round_sizes"]
-    pcts = preset["round_pcts"]
-    mins = preset["round_min"]
-    maxs = preset["round_max"]
-
-    # Small sets (<50 IPs): test ALL in every round — no funnel needed
+    preset = PRESETS[mode]
+    # Small sets (<=50 IPs): no funnel by percentage, only the maximum applies
     small_set = alive_count <= 50
 
     rounds = []
-    for size, pct, mn, mx in zip(sizes, pcts, mins, maxs):
-        if small_set:
-            keep = alive_count
-        else:
-            keep = int(alive_count * pct / 100) if pct < 100 else alive_count
-            if mn > 0:
-                keep = max(mn, keep)
-            if mx > 0:
-                keep = min(mx, keep)
-        keep = min(keep, alive_count)
+    for size, pct, mn, mx in zip(preset["round_sizes"], preset["round_pcts"],
+                                 preset["round_min"], preset["round_max"]):
+        keep = alive_count if small_set else max(mn, alive_count * pct // 100)
+        keep = min(keep, alive_count, mx or alive_count)
         if keep > 0:
             rounds.append(RoundCfg(size, keep))
-
     return rounds
 
 
-def parse_vless(uri: str) -> Optional[ConfigEntry]:
-    uri = uri.strip()
-    if not uri.startswith("vless://"):
-        return None
-    rest = uri[8:]
-    name = ""
-    if "#" in rest:
-        rest, name = rest.rsplit("#", 1)
-        name = urllib.parse.unquote(name)
-    if "?" in rest:
-        rest = rest.split("?", 1)[0]
-    if "@" not in rest:
-        return None
-    _, addr = rest.split("@", 1)
+_NET_ALIASES = {"raw": "tcp", "websocket": "ws", "splithttp": "xhttp",
+                "http-upgrade": "httpupgrade"}
+_VLESS_PARAMS = {"type", "security", "sni", "host", "path", "fp", "flow", "alpn",
+                 "encryption", "serviceName", "headerType", "pbk", "sid", "spx", "mode"}
+
+
+def _split_hostport(addr: str) -> Tuple[str, int]:
+    """'a.com:8443/' -> ('a.com', 8443). ValueError says what is wrong."""
+    addr = addr.split("/", 1)[0].strip()
     if addr.startswith("["):
-        if "]" not in addr:
-            return None
-        address = addr[1 : addr.index("]")]
+        host, bracket, rest = addr[1:].partition("]")
+        if not bracket or (rest and not rest.startswith(":")):
+            raise ValueError(f"malformed IPv6 address '{addr}'")
+        host = str(ipaddress.IPv6Address(host))
+        port_s = rest[1:]
+    elif addr.count(":") > 1:
+        host, port_s = str(ipaddress.IPv6Address(addr)), ""
     else:
-        address = addr.rsplit(":", 1)[0]
-    return ConfigEntry(address=address, name=name, original_uri=uri.strip())
+        host, _, port_s = addr.partition(":")
+    if not host or re.search(r"[\s\x00-\x1f\x7f]", host):
+        raise ValueError("missing or malformed server address")
+    if not port_s:
+        return host, 443
+    if not (port_s.isascii() and port_s.isdigit() and 1 <= int(port_s[:9]) <= 65535):
+        raise ValueError(f"invalid port '{port_s}' (must be 1-65535)")
+    return host, int(port_s)
 
 
-def parse_vmess(uri: str) -> Optional[ConfigEntry]:
+def _b64_decode(text: str) -> bytes:
+    """Decode standard or URL-safe base64, padded or not. ValueError if invalid."""
+    text = re.sub(r"\s+", "", text).replace("-", "+").replace("_", "/").rstrip("=")
+    return base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
+
+
+def _parse_uri(uri: str) -> dict:
+    """Parse a VLESS or VMess URI. ValueError explains why it is unusable."""
     uri = uri.strip()
-    if not uri.startswith("vmess://"):
-        return None
-    b64 = uri[8:]
-    if "#" in b64:
-        b64 = b64.split("#", 1)[0]
-    b64 += "=" * (-len(b64) % 4)
+    scheme = uri[:8].lower()
     try:
-        try:
-            raw = base64.b64decode(b64).decode("utf-8", errors="replace")
-        except Exception:
-            raw = base64.urlsafe_b64decode(b64).decode("utf-8", errors="replace")
-        obj = json.loads(raw)
-        if not isinstance(obj, dict):
-            return None
-    except Exception:
-        return None
-    address = str(obj.get("add", ""))
-    if not address:
-        return None
-    name = str(obj.get("ps", ""))
-    return ConfigEntry(address=address, name=name, original_uri=uri.strip())
+        if scheme == "vless://":
+            return _parse_vless_uri(uri)
+        if scheme == "vmess://":
+            return _parse_vmess_uri(uri)
+    except RecursionError:
+        raise ValueError("malformed VMess JSON") from None
+    raise ValueError("not a vless:// or vmess:// link")
+
+
+def _probe_port(parsed: dict) -> int:
+    """Port the scanner should test. Plain-HTTP ports cannot do a TLS test, so
+    those configs are judged by the same edge IP on 443."""
+    return parsed["port"] if parsed["security"] in ("tls", "reality") else 443
 
 
 def parse_config(uri: str) -> Optional[ConfigEntry]:
-    """Try parsing as VLESS or VMess."""
-    return parse_vless(uri) or parse_vmess(uri)
+    """Parse a VLESS or VMess URI into a scan entry."""
+    try:
+        parsed = _parse_uri(uri)
+    except ValueError:
+        return None
+    return ConfigEntry(address=parsed["address"], name=parsed["name"],
+                       original_uri=uri.strip(), port=_probe_port(parsed))
 
 
 def _infer_orig_sni(parsed: dict) -> str:
@@ -970,52 +988,23 @@ def _infer_orig_sni(parsed: dict) -> str:
     return parsed.get("host") or addr
 
 
-def parse_vless_full(uri: str) -> Optional[dict]:
-    """Parse VLESS URI into all component fields for Xray config generation."""
-    uri = uri.strip()
-    if not uri.startswith("vless://"):
-        return None
-    rest = uri[8:]
-    name = ""
-    if "#" in rest:
-        rest, name = rest.split("#", 1)
-        name = urllib.parse.unquote(name)
-    params_str = ""
-    if "?" in rest:
-        rest, params_str = rest.split("?", 1)
-    if "@" not in rest:
-        return None
-    uuid_part, addr_part = rest.split("@", 1)
-    if not uuid_part or len(uuid_part) < 8:
-        return None
-    if addr_part.startswith("["):
-        if "]" not in addr_part:
-            return None
-        bracket_end = addr_part.index("]")
-        address = addr_part[1:bracket_end]
-        port_str = addr_part[bracket_end + 2:] if len(addr_part) > bracket_end + 1 and addr_part[bracket_end + 1] == ":" else "443"
-    else:
-        parts = addr_part.rsplit(":", 1)
-        address = parts[0]
-        port_str = parts[1] if len(parts) > 1 and parts[1].isdigit() else "443"
-    if not address:
-        return None
-    try:
-        port = int(port_str)
-        if not (1 <= port <= 65535):
-            port = 443
-    except ValueError:
-        port = 443
+def _parse_vless_uri(uri: str) -> dict:
+    rest, _, name = uri[8:].partition("#")
+    rest, _, params_str = rest.partition("?")
+    uuid_part, at, addr_part = rest.partition("@")
+    if not at or not uuid_part:
+        raise ValueError("missing user ID or server address")
+    address, port = _split_hostport(addr_part)
     params = dict(urllib.parse.parse_qsl(params_str, keep_blank_values=True))
-    security = params.get("security") or "none"
+    net = (params.get("type") or "tcp").lower()
     return {
         "protocol": "vless",
-        "uuid": uuid_part,
+        "uuid": urllib.parse.unquote(uuid_part),
         "address": address,
         "port": port,
-        "name": name,
-        "type": params.get("type") or "tcp",
-        "security": security,
+        "name": urllib.parse.unquote(name),
+        "type": _NET_ALIASES.get(net, net),
+        "security": (params.get("security") or "none").lower(),
         "sni": params.get("sni") or "",
         "host": params.get("host") or "",
         "path": params.get("path") or "/",
@@ -1029,63 +1018,71 @@ def parse_vless_full(uri: str) -> Optional[dict]:
         "sid": params.get("sid", ""),
         "spx": params.get("spx", ""),
         "mode": params.get("mode") or "auto",
+        # Anything else (extra, authority, ech, pcs, ...) is kept and written back
+        "extra_params": {k: params[k] for k in sorted(params) if k not in _VLESS_PARAMS},
     }
 
 
-def parse_vmess_full(uri: str) -> Optional[dict]:
-    """Parse VMess base64 URI into all component fields for Xray config generation."""
-    uri = uri.strip()
-    if not uri.startswith("vmess://"):
-        return None
-    b64 = uri[8:]
-    if "#" in b64:
-        b64 = b64.split("#", 1)[0]
-    b64 += "=" * (-len(b64) % 4)
+def _parse_vmess_uri(uri: str) -> dict:
     try:
-        try:
-            raw = base64.b64decode(b64).decode("utf-8", errors="replace")
-        except ValueError:
-            raw = base64.urlsafe_b64decode(b64).decode("utf-8", errors="replace")
-        obj = json.loads(raw)
-        if not isinstance(obj, dict):
-            return None
-    except (ValueError, TypeError):
-        return None
-    address = str(obj.get("add", ""))
-    if not address:
-        return None
+        obj = json.loads(_b64_decode(uri[8:].split("#", 1)[0]).decode("utf-8", errors="replace"))
+    except ValueError:
+        raise ValueError("VMess payload is not base64-encoded JSON") from None
+    if not isinstance(obj, dict):
+        raise ValueError("VMess payload is not a JSON object")
+
+    def text(key: str, default: str = "") -> str:
+        val = obj.get(key)
+        return default if val is None or val == "" else str(val).strip()
+
+    address = text("add")
+    if ":" in address and not address.startswith("["):
+        address = f"[{address}]"
+    address, port = _split_hostport(f"{address}:{text('port', '443')}")
+    uuid_val = text("id")
+    if not uuid_val:
+        raise ValueError("missing user ID")
     try:
-        port = int(obj.get("port", 443))
-        if not (1 <= port <= 65535):
-            port = 443
-    except (ValueError, TypeError):
-        port = 443
-    try:
-        aid = int(obj.get("aid", 0))
-    except (ValueError, TypeError):
+        aid = int(text("aid", "0"))
+    except ValueError:
         aid = 0
-    uuid_val = str(obj.get("id", ""))
-    if not uuid_val or len(uuid_val) < 8:
-        return None
-    tls_val = str(obj.get("tls") or "")
+    net = text("net", "tcp").lower()
     return {
         "protocol": "vmess",
         "uuid": uuid_val,
         "address": address,
         "port": port,
-        "name": str(obj.get("ps") or ""),
-        "type": str(obj.get("net") or "tcp"),
-        "security": "tls" if tls_val.lower() == "tls" else "none",
-        "sni": str(obj.get("sni") or ""),
-        "host": str(obj.get("host") or ""),
-        "path": str(obj.get("path") or "/"),
-        "fp": str(obj.get("fp") or ""),
+        "name": text("ps"),
+        "type": _NET_ALIASES.get(net, net),
+        "security": "tls" if text("tls").lower() == "tls" else "none",
+        "sni": text("sni"),
+        "host": text("host"),
+        "path": text("path", "/"),
+        "fp": text("fp"),
         "aid": aid,
-        "scy": str(obj.get("scy") or "auto"),
-        "alpn": str(obj.get("alpn") or ""),
-        "headerType": str(obj.get("type") or ""),
-        "mode": str(obj.get("mode") or "auto"),
+        "scy": text("scy", "auto"),
+        "alpn": text("alpn"),
+        "headerType": text("type"),
+        "mode": text("mode", "auto"),
     }
+
+
+def parse_full(uri: str) -> Optional[dict]:
+    """Parse a VLESS or VMess URI into all component fields."""
+    try:
+        return _parse_uri(uri)
+    except ValueError:
+        return None
+
+
+def _vless_id_bytes(user_id: str) -> bytes:
+    """User ID on the wire. Xray maps IDs that are no UUID with UUIDv5."""
+    try:
+        return uuid_mod.UUID(user_id).bytes
+    except ValueError:
+        if not 1 <= len(user_id.encode("utf-8")) <= 30:
+            raise ValueError("invalid user ID") from None
+        return uuid_mod.uuid5(uuid_mod.UUID(int=0), user_id).bytes
 
 
 def build_xray_config(parsed: dict, sni: str, fragment: Optional[dict], port: int,
@@ -1128,6 +1125,7 @@ def build_xray_config(parsed: dict, sni: str, fragment: Optional[dict], port: in
     net = parsed.get("type", "tcp")
     sec = parsed.get("security", "tls")
     host = parsed.get("host") or sni
+    extra_params = parsed.get("extra_params") or {}
 
     stream: dict = {"network": net, "security": sec}
 
@@ -1139,13 +1137,16 @@ def build_xray_config(parsed: dict, sni: str, fragment: Optional[dict], port: in
         _fp = parsed.get("fp", "")
         if _fp:
             tls_cfg["fingerprint"] = _fp
-        if parsed.get("alpn"):
+        if net in ("ws", "httpupgrade"):
+            # The upgrade needs HTTP/1.1; if h2 is offered the server may pick it
+            tls_cfg["alpn"] = ["http/1.1"]
+        elif parsed.get("alpn"):
             tls_cfg["alpn"] = parsed["alpn"].split(",")
         stream["tlsSettings"] = tls_cfg
     elif sec == "reality":
         stream["realitySettings"] = {
             "serverName": sni,
-            "fingerprint": parsed.get("fp", "chrome"),
+            "fingerprint": parsed.get("fp") or "chrome",
             "publicKey": parsed.get("pbk", ""),
             "shortId": parsed.get("sid", ""),
             "spiderX": parsed.get("spx", ""),
@@ -1161,9 +1162,14 @@ def build_xray_config(parsed: dict, sni: str, fragment: Optional[dict], port: in
         grpc_cfg: dict = {
             "serviceName": parsed.get("serviceName") or (parsed.get("path", "") if parsed.get("path", "") != "/" else ""),
         }
-        if host:
-            grpc_cfg["authority"] = host
+        authority = extra_params.get("authority") or host
+        if authority:
+            grpc_cfg["authority"] = authority
+        if parsed.get("mode") == "multi" or parsed.get("headerType") == "multi":
+            grpc_cfg["multiMode"] = True
         stream["grpcSettings"] = grpc_cfg
+    elif net == "httpupgrade":
+        stream["httpupgradeSettings"] = {"path": parsed.get("path", "/"), "host": host}
     elif net in ("h2", "http"):
         stream["httpSettings"] = {
             "host": [host],
@@ -1186,6 +1192,12 @@ def build_xray_config(parsed: dict, sni: str, fragment: Optional[dict], port: in
         mode = parsed.get("mode", "auto")
         if mode and mode != "auto":
             xhttp_cfg["mode"] = mode
+        try:
+            extra = json.loads(extra_params.get("extra") or "null")
+        except ValueError:
+            extra = None
+        if isinstance(extra, dict):
+            xhttp_cfg["extra"] = extra
         stream["network"] = "xhttp"
         stream["xhttpSettings"] = xhttp_cfg
 
@@ -1213,12 +1225,13 @@ def build_vless_uri(parsed: dict, sni: str, tag: str) -> str:
     params = {
         "type": parsed.get("type", "tcp"),
         "security": security,
-        "sni": sni,
     }
+    if sni:
+        params["sni"] = sni
     _fp = parsed.get("fp", "")
     if _fp:
         params["fp"] = _fp
-    if (parsed.get("type") in ("ws", "h2", "http", "xhttp", "splithttp", "grpc")
+    if (parsed.get("type") in ("ws", "httpupgrade", "h2", "http", "xhttp", "splithttp", "grpc")
             or (parsed.get("type") == "tcp" and parsed.get("headerType") == "http")
             or parsed.get("host")):
         params["host"] = parsed.get("host") or sni
@@ -1247,12 +1260,16 @@ def build_vless_uri(parsed: dict, sni: str, tag: str) -> str:
         params["headerType"] = parsed["headerType"]
     if parsed.get("mode") and parsed["mode"] != "auto":
         params["mode"] = parsed["mode"]
-    qs = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    for k, v in (parsed.get("extra_params") or {}).items():
+        params.setdefault(k, v)
+    qs = urllib.parse.urlencode({k: v for k, v in params.items() if v != ""},
+                                quote_via=urllib.parse.quote)
     name = urllib.parse.quote(tag)
+    user_id = urllib.parse.quote(parsed["uuid"], safe="")
     addr = parsed["address"]
     if ":" in addr:
         addr = f"[{addr}]"
-    return f"vless://{parsed['uuid']}@{addr}:{parsed['port']}?{qs}#{name}"
+    return f"vless://{user_id}@{addr}:{parsed['port']}?{qs}#{name}"
 
 
 def build_vmess_uri(parsed: dict, sni: str, tag: str) -> str:
@@ -1290,371 +1307,650 @@ def _build_uri(parsed: dict, sni: str, tag: str) -> str:
     return build_vless_uri(parsed, sni, tag)
 
 
-def switch_transport(parsed: dict, new_transport: str, path: str = "") -> dict:
-    """Clone parsed config and change its transport type."""
-    new = copy.deepcopy(parsed)
-
-    # Only carry over path if it looks custom (not a transport default)
-    _default_paths = {"/", "/ws", "/xhttp", "/h2", "/grpc", "grpc"}
-    old_path = parsed.get("path", "/")
-    carry_path = old_path if old_path not in _default_paths else ""
-
-    # XTLS flow (e.g. xtls-rprx-vision) only works with TCP — clear for others
-    if new_transport != "tcp" and new.get("flow"):
-        new["flow"] = ""
-
-    if new_transport == "ws":
-        new["type"] = "ws"
-        new["path"] = path or carry_path or "/ws"
-        new["headerType"] = ""
-        new.pop("mode", None)
-        new.pop("serviceName", None)
-    elif new_transport in ("xhttp", "splithttp"):
-        new["type"] = "xhttp"
-        new["path"] = path or carry_path or "/xhttp"
-        new["mode"] = parsed.get("mode", "auto")
-        new["headerType"] = ""
-        new.pop("serviceName", None)
-    elif new_transport == "grpc":
-        new["type"] = "grpc"
-        svc = path or parsed.get("serviceName") or "grpc"
-        if svc.startswith("/"):
-            svc = svc[1:]
-        new["serviceName"] = svc
-        new["path"] = ""
-        new["headerType"] = ""
-        new.pop("mode", None)
-    elif new_transport in ("h2", "http"):
-        new["type"] = "h2"
-        new["path"] = path or carry_path or "/h2"
-        new["headerType"] = ""
-        new.pop("mode", None)
-        new.pop("serviceName", None)
-    elif new_transport == "tcp":
-        new["type"] = "tcp"
-        new["path"] = "/"
-        new["headerType"] = ""
-        new.pop("mode", None)
-        new.pop("serviceName", None)
-        # VLESS+REALITY+TCP requires XTLS flow
-        if (new.get("security") == "reality"
-                and new.get("protocol", "vless") == "vless"
-                and not new.get("flow")):
-            new["flow"] = "xtls-rprx-vision"
-    else:
-        return new
-
-    return new
-
-
 # ─── Advanced Proxy & VPN Features (Zero Dependencies) ─────────────────────
 
 
 def resolve_doh(domain: str, timeout: float = 3.0) -> List[str]:
     """Resolve a domain name over HTTPS using Cloudflare DoH (1.1.1.1)."""
-    if _is_cf_address(domain) or re.match(r"^\d+\.\d+\.\d+\.\d+$", domain):
-        return [domain]
-    url = f"https://1.1.1.1/dns-query?name={urllib.parse.quote(domain)}&type=A"
-    req = urllib.request.Request(url, headers={"Accept": "application/dns-json", "User-Agent": f"cfray/{VERSION}"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode())
-            if data.get("Status") == 0:
-                answers = data.get("Answer", [])
-                return [a["data"] for a in answers if a.get("type") == 1]
-    except Exception:
+        return [str(ipaddress.ip_address(domain))]
+    except ValueError:
         pass
+    try:
+        name = domain.encode("idna").decode("ascii")
+        url = f"https://1.1.1.1/dns-query?name={urllib.parse.quote(name)}&type=A"
+        req = urllib.request.Request(url, headers={"Accept": "application/dns-json", "User-Agent": f"cfray/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(65536).decode())
+        if data.get("Status") == 0:
+            return [str(ipaddress.IPv4Address(a["data"]))
+                    for a in data.get("Answer", []) if a.get("type") == 1]
+    except Exception as e:
+        _dbg(f"DoH failed for {domain}: {e}")
     return []
 
 
-def fetch_geo_colo(ip: str, timeout: float = 3.0) -> Tuple[str, str]:
-    """Return (colo_code, country_code) for an IP."""
-    url = f"http://{ip}/cdn-cgi/trace"
-    req = urllib.request.Request(url, headers={"Host": "cp.cloudflare.com", "User-Agent": f"cfray/{VERSION}"})
+# Cloudflare data centre code -> country (from www.cloudflarestatus.com)
+_COLO_COUNTRY = {
+    colo: item[:2]
+    for item in (
+        "AE:DXB AL:TIA AM:EVN AO:LAD AR:COR,EZE,NQN AT:VIE AU:ADL,BNE,CBR,HBA,MEL,PER,SYD "
+        "AZ:GYD,LLK BB:BGI BD:CGP,DAC BE:BRU BF:OUA BG:SOF BH:BAH BN:BWN BO:LPB "
+        "BR:ARU,BEL,BSB,CAW,CFC,CGB,CNF,CWB,FLN,FOR,GIG,GRU,GYN,JDO,JOI,MAO,NVT,PMW "
+        "BR:POA,QWJ,RAO,REC,SJK,SJP,SOD,SSA,UDI,VCP,VIX,XAP BT:PBH BW:GBE BY:MSQ "
+        "CA:YHZ,YUL,YVR,YWG,YXE,YYC,YYZ CD:FIH CH:GVA,ZRH CI:ABJ,ASK CL:ARI,SCL CM:DLA "
+        "CN:ACX,AVA,CAN,CGD,CGO,CKG,CSX,CTU,CZX,DLC,FOC,FUO,HAK,HGH,HYN,JXG,KHN,KMG "
+        "CN:KWE,LHW,LYA,PKX,SHA,SJW,SZX,TAO,TEN,TNA,TYN,WUH,XFN,XIY CO:BAQ,BOG,CLO,MDE CR:SJO "
+        "CY:LCA CZ:PRG DE:DUS,FRA,HAM,MUC,STR,TXL DJ:JIB DK:CPH DO:SDQ,STI DZ:AAE,ALG,CZL,ORN "
+        "EC:GYE,UIO EE:TLL EG:CAI ES:BCN,MAD ET:ADD FI:HEL FJ:SUV FR:BOD,CDG,LYS,MRS "
+        "GB:LHR,MAN GD:GND GE:TBS GH:ACC GR:ATH,SKG GT:GUA GU:GUM GY:GEO HK:HKG HN:SAP,TGU "
+        "HR:ZAG HU:BUD ID:CGK,DPS,JOG,MLG IE:DUB IL:HFA,TLV "
+        "IN:AGR,AIP,AMD,BBI,BDQ,BLR,BOM,CCU,CJB,CNN,COK,DED,DEL,HYD,IXC,JAI,JRG,KNU "
+        "IN:LUH,MAA,NAG,PAT,PNQ,TEZ,UDR IQ:BGW,BSR,EBL,ISU,NJF,XNH IS:KEF IT:FCO,MXP,PMO "
+        "JM:KIN JO:AMM JP:FUK,KIX,NRT,OKA KE:MBA,NBO KG:FRU KH:PNH KR:ICN KW:KWI "
+        "KZ:AKX,ALA,NQZ LA:VTE LB:BEY LK:CMB LT:VNO LU:LUX LV:RIX MD:KIV MG:TNR MK:SKP MN:ULN "
+        "MO:MFM MT:MLA MU:MRU MV:MLE MW:LLW MX:GDL,MEX,MTY,QRO MY:JHB,KCH,KUL MZ:MPM NA:WDH "
+        "NC:NOU NG:LOS NL:AMS NO:OSL NP:KTM NZ:AKL,CHC,WLG OM:MCT PA:PTY PE:LIM PF:PPT "
+        "PH:CEB,CGY,CRK,MNL PK:ISB,KHI,LHE PL:WAW,WRO PR:SJU PS:ZDM PT:LIS PY:ASU QA:DOH "
+        "RE:RUN RO:OTP RS:BEG RU:DME,LED RW:KGL SA:DMM,JED,RUH SE:ARN,GOT SG:SIN SI:LJU "
+        "SK:BTS SN:DKR SR:PBM TH:BKK,CNX,URT TJ:DYU TN:TUN TR:ADB,IST TT:POS TW:KHH,TPE "
+        "TZ:DAR UA:KBP UG:EBB "
+        "US:ABQ,ANC,ATL,AUS,BGR,BNA,BOS,CLE,CLT,CMH,CVG,DEN,DFW,DTW,EWR,FSD,HNL,IAD "
+        "US:IAH,IND,JAX,LAS,LAX,MCI,MEM,MIA,MSP,OKC,OMA,ORD,ORF,PDX,PHL,PHX,PIT,RDU "
+        "US:RIC,SAN,SAT,SEA,SFO,SJC,SLC,SMF,STL,TLH,TPA VN:DAD,HAN,SGN XK:PRN ZA:CPT,DUR,JNB "
+        "ZM:LUN ZW:HRE "
+    ).split()
+    for colo in item[3:].split(",")
+}
+
+
+def fetch_geo_colo(ip: str, timeout: float = 3.0) -> str:
+    """Ask an edge IP which data centre answers there, e.g. 'FRA'. '' if unknown.
+
+    /cdn-cgi/trace also has a loc= field, but that is the visitor's country."""
+    host = f"[{ip}]" if ":" in ip else ip
+    req = urllib.request.Request(f"http://{host}/cdn-cgi/trace", headers={
+        "Host": "cp.cloudflare.com", "User-Agent": f"cfray/{VERSION}"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            txt = resp.read().decode("utf-8", errors="replace")
-            colo, loc = "", ""
-            for line in txt.splitlines():
-                if line.startswith("colo="): colo = line.split("=", 1)[1].strip()
-                elif line.startswith("loc="): loc = line.split("=", 1)[1].strip()
-            if colo or loc: return colo, loc
+            m = re.search(r"^colo=([A-Z]{3})\s*$", resp.read(4096).decode("latin-1"), re.M)
+            return m.group(1) if m else ""
     except Exception:
-        pass
-    try:
-        url2 = f"http://ip-api.com/json/{ip}?fields=countryCode"
-        with urllib.request.urlopen(url2, timeout=timeout) as resp2:
-            data = json.loads(resp2.read().decode())
-            return "", data.get("countryCode", "")
-    except Exception:
-        pass
-    return "", ""
+        return ""
+
+
+def _x25519_public(private: bytes) -> bytes:
+    """X25519 public key of a 32-byte private key (RFC 7748)."""
+    prime = 2 ** 255 - 19
+    k = bytearray(private)
+    k[0] &= 248
+    k[31] = (k[31] & 127) | 64
+    n = int.from_bytes(k, "little")
+    x1, x2, z2, x3, z3 = 9, 1, 0, 9, 1
+    for t in range(254, -1, -1):
+        bit = (n >> t) & 1
+        if bit:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        a, b, c, d = x2 + z2, x2 - z2, x3 + z3, x3 - z3
+        da, cb, aa, bb = d * a % prime, c * b % prime, a * a % prime, b * b % prime
+        x3, z3 = pow(da + cb, 2, prime), x1 * pow(da - cb, 2, prime) % prime
+        e = aa - bb
+        x2, z2 = aa * bb % prime, e * (aa + 121665 * e) % prime
+        if bit:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+    return (x2 * pow(z2, prime - 2, prime) % prime).to_bytes(32, "little")
+
+
+def _x25519_keypair() -> Tuple[bytes, bytes]:
+    """Fresh (private, public) X25519 key pair."""
+    k = bytearray(secrets.token_bytes(32))
+    k[0] &= 248
+    k[31] = (k[31] & 127) | 64
+    return bytes(k), _x25519_public(bytes(k))
 
 
 def generate_warp_config() -> Tuple[bool, str, str]:
-    """Register anonymous Cloudflare WARP client via API."""
+    """Register anonymous Cloudflare WARP client via API. Returns (ok, conf, info)."""
     try:
-        _xbin = xray_find_binary(None)
-        priv_key, pub_key = "", ""
-        if _xbin:
-            priv_key, pub_key = deploy_generate_reality_keys(_xbin)
-        if not priv_key or not pub_key:
-            return False, "", "WARP generation requires xray binary for x25519 curve keys"
-        
-        url = "https://api.cloudflareclient.com/v0a2158/reg"
-        headers = {"User-Agent": "okhttp/3.12.1", "Content-Type": "application/json"}
+        priv, pub = _x25519_keypair()
         payload = {
             "install_id": deploy_generate_uuid(),
-            "tos": time.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
-            "key": pub_key,
+            "tos": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "key": base64.b64encode(pub).decode(),
             "fcm_token": f"{deploy_generate_uuid()}:APA91b{deploy_generate_uuid()[:10]}",
-            "type": "Android", "locale": "en_US"
+            "type": "Android", "locale": "en_US",
         }
-        req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
+        req = urllib.request.Request(
+            "https://api.cloudflareclient.com/v0a2158/reg", data=json.dumps(payload).encode(),
+            headers={"User-Agent": "okhttp/3.12.1", "Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
-            cfg = data.get("config", {})
-            peer = cfg.get("peers", [{}])[0] if cfg.get("peers") else {}
-            peer_pub = peer.get("public_key", "")
-            ep = peer.get("endpoint", {"host": "162.159.192.1", "port": 2408})
-            iface = cfg.get("interface", {})
-            addrs = iface.get("addresses", {"v4": "172.16.0.2/32"})
-            v4 = addrs.get("v4", "172.16.0.2/32")
-            v6 = addrs.get("v6", "")
-            addr_str = f"{v4}, {v6}" if v6 else v4
-            
-            wg_conf = f"[Interface]\nPrivateKey = {priv_key}\nAddress = {addr_str}\nDNS = 1.1.1.1, 2606:4700:4700::1111\nMTU = 1280\n\n[Peer]\nPublicKey = {peer_pub}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {ep.get('host', '162.159.192.1')}:{ep.get('port', 2408)}\nKeepalive = 25\n"
-            return True, wg_conf, f"Device ID: {data.get('id', '')}"
+            data = json.loads(resp.read(1_000_000).decode())
+        cfg = data.get("config") or {}
+        peer = (cfg.get("peers") or [{}])[0]
+        if not peer.get("public_key"):
+            return False, "", "unexpected answer from the WARP API (no peer key)"
+        # endpoint.host already contains the port: "engage.cloudflareclient.com:2408"
+        endpoint = str((peer.get("endpoint") or {}).get("host") or "engage.cloudflareclient.com")
+        if ":" not in endpoint:
+            endpoint += ":2408"
+        addrs = (cfg.get("interface") or {}).get("addresses") or {}
+        address = ", ".join(a for a in (addrs.get("v4") or "172.16.0.2/32", addrs.get("v6")) if a)
+        conf = (
+            "[Interface]\n"
+            f"PrivateKey = {base64.b64encode(priv).decode()}\n"
+            f"Address = {address}\n"
+            "DNS = 1.1.1.1, 2606:4700:4700::1111\n"
+            "MTU = 1280\n\n"
+            "[Peer]\n"
+            f"PublicKey = {peer['public_key']}\n"
+            "AllowedIPs = 0.0.0.0/0, ::/0\n"
+            f"Endpoint = {endpoint}\n"
+            "PersistentKeepalive = 25\n"
+        )
+        return True, conf, f"Device ID: {data.get('id', '')}"
     except Exception as e:
         return False, "", str(e)
+
+
+def _write_private(path: str, text: str):
+    """Write a file only its owner can read (keys, client links)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        if hasattr(os, "fchmod"):
+            os.fchmod(f.fileno(), 0o600)  # the file may already exist with loose rights
+        f.write(text)
+
+
+# Xray treats any other value like "auto", the clients refuse the whole file
+_VMESS_CIPHERS = {c: c for c in ("none", "zero", "aes-128-gcm", "chacha20-poly1305")}
+_VMESS_CIPHERS["chacha20-ietf-poly1305"] = "chacha20-poly1305"
+# Names that mihomo uses itself
+_RESERVED_NAMES = ("DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE")
+_VLESS_ENC_RE = re.compile(r"mlkem768x25519plus\.(?:native|xorpub|random)\.[01]rtt(?:\.[\w-]+)*"
+                           r"\.(?:[\w-]{43}|[\w-]{1579})", re.ASCII)
+_UTLS_NAMES = {"chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android",
+               "random", "randomized"}
+
+
+def _reality_usable(p: dict) -> bool:
+    """Are the REALITY key and short ID well-formed? The clients refuse the whole
+    file if one node has a bad one."""
+    try:
+        return (len(_b64_decode(p["pbk"])) == 32
+                and re.fullmatch(r"([0-9a-fA-F]{2}){0,8}", p["sid"]) is not None)
+    except ValueError:
+        return False
+
+
+def _export_nodes(results: List[Result], top: int) -> List[Tuple[str, dict]]:
+    """(unique name, parsed config) for the client exporters; at most *top* configs."""
+    nodes: List[Tuple[str, dict]] = []
+    used = set(_RESERVED_NAMES)
+    next_no: Dict[str, int] = {}  # counting from 2 for each name takes minutes for long lists
+    for r in results:
+        for uri in r.uris:
+            if 0 < top <= len(nodes):
+                return nodes
+            p = parse_full(uri)
+            if not p:
+                continue
+            if p["security"] == "reality" and not _reality_usable(p):
+                _dbg(f"client export: malformed REALITY key or short ID, skipped {p['name']}")
+                continue
+            base = "".join(c for c in p["name"] if c.isprintable()).strip() or f"cf-{r.ip}"
+            name = base
+            while name in used:
+                next_no[base] = next_no.get(base, 1) + 1
+                name = f"{base} {next_no[base]}"
+            used.add(name)
+            if p["security"] in ("tls", "reality"):
+                p["sni"] = p["sni"] or _infer_orig_sni(p)
+            fp = p.get("fp") or ("chrome" if p["security"] == "reality" else "")
+            p["fp"] = fp if fp in _UTLS_NAMES or not fp else "chrome"
+            nodes.append((name, p))
+    return nodes
+
+
+def _split_early_data(path: str) -> Tuple[str, int]:
+    """'/ws?ed=2560' -> ('/ws', 2560)"""
+    m = re.match(r"^([^?]*)\?ed=(\d{1,5})$", path)
+    return (m.group(1) or "/", int(m.group(2))) if m else (path or "/", 0)
 
 
 def export_singbox_json(results: List[Result], top: int = 50) -> str:
     """Generate Sing-box JSON profile outbounds list."""
     outbounds = []
-    limit = top if top > 0 else len(results)
-    for r in results[:limit]:
-        for uri in r.uris:
-            parsed = parse_vless_full(uri) or parse_vmess_full(uri)
-            if not parsed: continue
-            tag = urllib.parse.unquote(uri.split("#", 1)[1]) if "#" in uri else f"cf-{r.ip}"
-            ob = {
-                "type": parsed.get("protocol", "vless"),
-                "tag": tag, "server": parsed.get("address", r.ip),
-                "server_port": int(parsed.get("port", 443)),
-                "uuid": parsed.get("uuid", ""),
-            }
-            if ob["type"] == "vmess":
-                ob["security"] = parsed.get("scy", "auto")
-                ob["alter_id"] = int(parsed.get("aid", 0))
-            net = parsed.get("type", "tcp")
+    for name, p in _export_nodes(results, top):
+        net, sec = p["type"], p["security"]
+        if net not in ("tcp", "ws", "httpupgrade", "grpc", "h2", "http") or (
+                net == "tcp" and p.get("headerType") == "http"):
+            _dbg(f"sing-box export: no {net} transport, skipped {name}")
+            continue
+        if p.get("encryption", "none").lower() != "none":
+            _dbg(f"sing-box export: no VLESS encryption, skipped {name}")
+            continue
+        p["path"] = re.sub(r"%(?![0-9a-fA-F]{2})", "%25", p["path"])  # it must be a valid URL path
+        ob: dict = {"type": p["protocol"], "tag": name, "server": p["address"],
+                    "server_port": p["port"], "uuid": p["uuid"]}
+        if p["protocol"] == "vmess":
+            cipher = _VMESS_CIPHERS.get(p["scy"].lower(), "auto")
+            ob["security"] = "aes-128-gcm" if cipher == "auto" else cipher
+            ob["alter_id"] = p["aid"]
+        elif p.get("flow"):
+            ob["flow"] = "xtls-rprx-vision"
+        host = p.get("host") or p["sni"]
+        if net in ("ws", "httpupgrade"):
+            path, early = _split_early_data(p["path"])
+            tr: dict = {"type": net, "path": path}
             if net == "ws":
-                tr = {"type": "ws", "path": parsed.get("path", "/ws")}
-                if parsed.get("host"): tr["headers"] = {"Host": parsed.get("host")}
-                ob["transport"] = tr
-            elif net in ("xhttp", "splithttp"):
-                ob["transport"] = {"type": "http", "path": parsed.get("path", "/xhttp")}
-            elif net == "grpc":
-                ob["transport"] = {"type": "grpc", "service_name": parsed.get("serviceName", "grpc")}
-            sec = parsed.get("security", "")
-            if sec == "tls":
-                tls = {"enabled": True, "insecure": True}
-                if parsed.get("sni"): tls["server_name"] = parsed.get("sni")
-                ob["tls"] = tls
-            elif sec == "reality":
-                tls = {"enabled": True, "reality": {"enabled": True, "public_key": parsed.get("pbk", ""), "short_id": parsed.get("sid", "")}}
-                if parsed.get("sni"): tls["server_name"] = parsed.get("sni")
-                ob["tls"] = tls
-            outbounds.append(ob)
+                if host:
+                    tr["headers"] = {"Host": host}
+                if early:
+                    tr["max_early_data"] = early
+                    tr["early_data_header_name"] = "Sec-WebSocket-Protocol"
+            elif host:
+                tr["host"] = host
+            ob["transport"] = tr
+        elif net == "grpc":
+            ob["transport"] = {"type": "grpc",
+                               "service_name": p.get("serviceName") or p["path"].strip("/")}
+        elif net in ("h2", "http"):
+            ob["transport"] = {"type": "http", "path": p["path"]}
+            if host:
+                ob["transport"]["host"] = host.split(",")
+        if sec in ("tls", "reality"):
+            tls: dict = {"enabled": True, "server_name": p["sni"]}
+            if p["fp"]:
+                tls["utls"] = {"enabled": True, "fingerprint": p["fp"]}
+            if p.get("alpn") and net not in ("ws", "httpupgrade"):
+                tls["alpn"] = p["alpn"].split(",")
+            if sec == "reality":
+                tls["reality"] = {"enabled": True, "public_key": p["pbk"], "short_id": p["sid"]}
+            ob["tls"] = tls
+        outbounds.append(ob)
     return json.dumps({"outbounds": outbounds}, indent=2)
 
 
 def export_clash_meta_yaml(results: List[Result], top: int = 50) -> str:
     """Generate Clash Meta YAML proxies list."""
-    lines = ["proxies:"]
-    limit = top if top > 0 else len(results)
-    for r in results[:limit]:
-        for uri in r.uris:
-            parsed = parse_vless_full(uri) or parse_vmess_full(uri)
-            if not parsed: continue
-            name = urllib.parse.unquote(uri.split("#", 1)[1]) if "#" in uri else f"cf-{r.ip}"
-            name = name.replace('"', '')
-            proto = parsed.get("protocol", "vless")
-            row = f"  - name: \"{name}\"\n    type: {proto}\n    server: {parsed.get('address', r.ip)}\n    port: {parsed.get('port', 443)}\n    uuid: {parsed.get('uuid', '')}\n    network: {parsed.get('type', 'tcp')}"
-            if proto == "vmess":
-                row += f"\n    alterId: {parsed.get('aid', 0)}\n    cipher: {parsed.get('scy', 'auto')}"
-            sec = parsed.get("security", "")
-            if sec in ("tls", "reality"):
-                row += "\n    tls: true\n    skip-cert-verify: true"
-                if parsed.get("sni"): row += f"\n    servername: {parsed.get('sni')}"
+    rows = []
+    for name, p in _export_nodes(results, top):
+        net, sec = p["type"], p["security"]
+        if net not in ("tcp", "ws", "httpupgrade", "grpc", "h2", "http", "xhttp") or (
+                net == "xhttp" and p["protocol"] == "vmess"):
+            _dbg(f"clash export: no {p['protocol']}+{net}, skipped {name}")
+            continue
+        encryption = p.get("encryption", "none")
+        if encryption.lower() != "none" and not _VLESS_ENC_RE.fullmatch(encryption):
+            _dbg(f"clash export: malformed VLESS encryption, skipped {name}")
+            continue
+        px: dict = {"name": name, "type": p["protocol"], "server": p["address"],
+                    "port": p["port"], "uuid": p["uuid"], "udp": True}
+        if p["protocol"] == "vmess":
+            px["alterId"] = p["aid"]
+            px["cipher"] = _VMESS_CIPHERS.get(p["scy"].lower(), "auto")
+        else:
+            if p.get("flow"):
+                px["flow"] = "xtls-rprx-vision"
+            if encryption.lower() != "none":
+                px["encryption"] = encryption
+        host = p.get("host") or p["sni"]
+        if net in ("ws", "httpupgrade"):
+            path, early = _split_early_data(p["path"])
+            opts: dict = {"path": path}
+            if host:
+                opts["headers"] = {"Host": host}
+            if net == "httpupgrade":
+                opts["v2ray-http-upgrade"] = True
+            elif early:
+                opts["max-early-data"] = early
+                opts["early-data-header-name"] = "Sec-WebSocket-Protocol"
+            px["network"], px["ws-opts"] = "ws", opts
+        elif net == "grpc":
+            px["network"] = "grpc"
+            px["grpc-opts"] = {"grpc-service-name": p.get("serviceName") or p["path"].strip("/")}
+        elif net in ("h2", "http"):
+            px["network"], px["h2-opts"] = "h2", {"path": p["path"]}
+            if host:
+                px["h2-opts"]["host"] = host.split(",")
+        elif net == "xhttp":
+            px["network"] = "xhttp"
+            px["xhttp-opts"] = {"path": p["path"], "mode": p["mode"] if p["mode"] in (
+                "packet-up", "stream-up", "stream-one") else "auto"}
+            if host:
+                px["xhttp-opts"]["host"] = host
+        elif p.get("headerType") == "http":
+            px["network"], px["http-opts"] = "http", {"path": [p["path"]]}
+            if host:
+                px["http-opts"]["headers"] = {"Host": [host]}
+        if sec in ("tls", "reality"):
+            px["tls"] = True
+            px["servername"] = p["sni"]
+            if p["fp"]:
+                px["client-fingerprint"] = p["fp"]
+            if p.get("alpn") and net not in ("ws", "httpupgrade"):
+                px["alpn"] = p["alpn"].split(",")
             if sec == "reality":
-                row += f"\n    reality-opts:\n      public-key: {parsed.get('pbk', '')}\n      short-id: {parsed.get('sid', '')}"
-            net = parsed.get("type", "tcp")
-            if net == "ws":
-                row += f"\n    ws-opts:\n      path: \"{parsed.get('path', '/ws')}\""
-                if parsed.get("host"): row += f"\n      headers:\n        Host: {parsed.get('host')}"
-            elif net == "grpc":
-                row += f"\n    grpc-opts:\n      grpc-service-name: \"{parsed.get('serviceName', 'grpc')}\""
-            lines.append(row)
-    return "\n".join(lines) + "\n"
+                px["reality-opts"] = {"public-key": p["pbk"], "short-id": p["sid"],
+                                      "support-x25519mlkem768": True}
+        # A JSON object is valid YAML and needs no hand-made quoting
+        rows.append("  - " + json.dumps(px, ensure_ascii=False))
+    return "proxies:\n" + "\n".join(rows) + "\n" if rows else "proxies: []\n"
 
 
-def run_sub_server(st: State, port: int = 8080):
-    """Host top configs via local HTTP server."""
+def _find_sub_source() -> str:
+    """Newest exported config list in results/, else the best local config file."""
+    found = [p for pat in ("*_top*.txt", "*_all_sorted.txt", "*_full_sorted.txt", "cleaned_sub.txt")
+             for p in globmod.glob(os.path.join(RESULTS_DIR, pat)) if _read_uris(p)]
+    if found:
+        # A scan writes several lists within the same moment: prefer the top list
+        newest = max(os.path.getmtime(p) for p in found)
+        recent = [p for p in found if newest - os.path.getmtime(p) < 5]
+        return next((p for p in recent if "_top" in os.path.basename(p)), recent[0])
+    return next((p for p, kind, _ in find_config_files() if kind == "configs"), "")
+
+
+def _read_uris(path: str) -> List[str]:
+    """All VLESS/VMess links in a file."""
+    try:
+        return [ln.strip() for ln in _read_text(path).splitlines()
+                if ln.strip()[:8].lower() in ("vless://", "vmess://")]
+    except OSError:
+        return []
+
+
+def _lan_ip() -> str:
+    """This machine's address on the local network ('' if unknown)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # UDP connect sends nothing
+            return s.getsockname()[0]
+    except OSError:
+        return ""
+
+
+def run_sub_server(uris: List[str], port: int = 8080, lan: bool = False) -> bool:
+    """Serve links over HTTP until Ctrl+C: "/" plain text, "/b64" base64.
+
+    Only this computer can connect unless *lan* is set: the links contain the
+    user IDs of the proxies. Call from the main thread. False if it cannot listen."""
+    plain = "\n".join(uris).encode("utf-8")
+    pages = {"/": plain, "/b64": base64.b64encode(plain)}
+
     class SubHandler(http.server.BaseHTTPRequestHandler):
+        timeout = 15
+
         def do_GET(self):
+            body = pages.get(self.path.split("?", 1)[0])
+            if body is None:
+                self.send_error(404)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            alive = sorted_alive(st, "score")
-            lines = [u for r in alive[:st.top or 50] for u in r.uris]
-            raw = "\n".join(lines)
-            if self.path.endswith("/b64"):
-                self.wfile.write(base64.b64encode(raw.encode()).decode().encode())
-            else:
-                self.wfile.write(raw.encode())
-        def log_message(self, format, *args): pass
-    server = http.server.HTTPServer(("", port), SubHandler)
-    print(f"\n🚀 Local Subscription Server running at http://localhost:{port}/ (Ctrl+C to stop)")
-    try: server.serve_forever()
-    except KeyboardInterrupt: server.server_close()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        do_HEAD = do_GET
+
+        def log_message(self, format, *args):
+            pass
+
+    try:
+        server = http.server.ThreadingHTTPServer(("0.0.0.0" if lan else "127.0.0.1", port), SubHandler)
+    except (OSError, OverflowError) as e:
+        print(f"\n  Error: cannot listen on port {port}: {e}")
+        return False
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"\n🚀 Subscription server: {len(uris)} links at http://localhost:{port}/  (base64: /b64)")
+    if lan:
+        print(f"   Other devices on your network: http://{_lan_ip() or '<this-computer>'}:{port}/")
+        print("   Anyone on this network can read the links while it runs.")
+    print("   Press Ctrl+C to stop.")
+    # asyncio.run() on Python 3.11+ swallows the first Ctrl+C otherwise
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\n  Server stopped.")
+    finally:
+        signal.signal(signal.SIGINT, old)
+        server.shutdown()
+        server.server_close()
+    return True
 
 
 def clean_subscriptions(source_input: str, output_path: str) -> Tuple[int, int, str]:
-    """Deduplicate and clean subscription links."""
-    configs = fetch_sub(source_input) if source_input.startswith(("http://", "https://")) else load_input(source_input)
-    if not configs: return 0, 0, ""
-    unique_map = {}
+    """Remove invalid and duplicate links. Returns (links read, kept, output path).
+
+    Two links are duplicates only if everything except the name is equal."""
+    if source_input.lower().startswith(("http://", "https://")):
+        configs = fetch_sub(source_input)
+    else:
+        configs = load_input(source_input)
+    unique: Dict[tuple, str] = {}
+    total = 0
     for c in configs:
-        uri = c.original_uri
-        parsed = parse_vless_full(uri) or parse_vmess_full(uri)
-        if not parsed: continue
-        key = (parsed.get("protocol", "vless"), parsed.get("uuid", ""), parsed.get("host") or parsed.get("sni") or parsed.get("address", ""), parsed.get("path", "/"), parsed.get("port", 443))
-        if key not in unique_map: unique_map[key] = uri
-    os.makedirs(RESULTS_DIR, exist_ok=True)
+        parsed = parse_full(c.original_uri)
+        if not parsed:
+            continue
+        total += 1
+        key = tuple(sorted((k, str(v)) for k, v in parsed.items() if k != "name"))
+        unique.setdefault(key, c.original_uri)
+    if not unique:
+        return 0, 0, ""
     out_p = output_path or _results_path("cleaned_sub.txt")
-    with open(out_p, "w", encoding="utf-8") as f:
-        for idx, uri in enumerate(unique_map.values(), 1):
-            base = uri.split("#", 1)[0]
-            f.write(f"{base}#CF-Clean-{idx}\n")
-    return len(configs), len(unique_map), out_p
+    with open(out_p, "w", encoding="utf-8", errors="replace") as f:
+        f.write("\n".join(unique.values()) + "\n")
+    return total, len(unique), out_p
 
 
 def inspect_uri(uri: str) -> Tuple[bool, str]:
-    """Deep inspection and diagnostic validation of a VLESS/VMess URI."""
-    if not uri: return False, "Empty URI provided."
-    parsed = parse_vless_full(uri) or parse_vmess_full(uri)
-    if not parsed: return False, "Malformed URI: could not parse VLESS or VMess parameters."
-    
-    proto = parsed.get("protocol", "vless").upper()
-    uuid = parsed.get("uuid", "")
-    addr = parsed.get("address", "")
-    port = parsed.get("port", 443)
-    net = parsed.get("type", "tcp")
-    sec = parsed.get("security", "none")
-    sni = parsed.get("sni", "")
-    path = parsed.get("path", "")
-    pbk = parsed.get("pbk", "")
-    
-    warnings = []
-    import re
-    if not re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", uuid):
-        warnings.append(f"⚠️ Non-standard UUID syntax: '{uuid}'")
+    """Inspect a VLESS/VMess URI. Returns (usable, report)."""
+    if not uri.strip():
+        return False, "  Empty URI provided."
     try:
-        p_int = int(port)
-        if not (1 <= p_int <= 65535): warnings.append(f"⚠️ Out-of-bounds Port: {port}")
-    except ValueError:
-        warnings.append(f"⚠️ Invalid non-numeric Port: {port}")
-    
-    if net in ("ws", "xhttp", "splithttp") and not path.startswith("/"):
-        warnings.append(f"⚠️ Path should start with '/': '{path}'")
-    if sec == "reality" and len(pbk) < 40:
-        warnings.append("⚠️ REALITY public-key (pbk) appears unusually short.")
-        
+        p = _parse_uri(uri)
+    except ValueError as e:
+        return False, f"  {A.RED}❌ Unusable link: {_clean(str(e))}{A.RST}"
+
+    net, sec, addr = p["type"], p["security"], p["address"]
+    pbk, flow, path = p.get("pbk", ""), p.get("flow", ""), p["path"]
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if not re.match(r"^[0-9a-fA-F]{8}(-?)[0-9a-fA-F]{4}\1[0-9a-fA-F]{4}\1[0-9a-fA-F]{4}\1[0-9a-fA-F]{12}$", p["uuid"]):
+        if len(p["uuid"].encode("utf-8")) <= 30:
+            warnings.append("User ID is not a UUID. Xray accepts it, other clients may not.")
+        else:
+            errors.append(f"Invalid UUID: '{p['uuid']}'")
+    if net in ("h2", "http", "quic"):
+        errors.append(f"The {net} transport was removed from Xray. Use xhttp instead.")
+    elif net not in ("tcp", "ws", "grpc", "xhttp", "httpupgrade", "kcp", "mkcp"):
+        errors.append(f"Unknown transport: '{net}'")
+    if sec not in ("none", "tls", "reality"):
+        errors.append(f"Unknown security: '{sec}'")
+    if net in ("ws", "xhttp", "httpupgrade") and not path.startswith("/"):
+        warnings.append(f"Path should start with '/': '{path}'")
+    if net == "grpc" and not (p.get("serviceName") or path.strip("/")):
+        warnings.append("gRPC without a serviceName.")
+    if sec == "reality":
+        try:
+            if len(_b64_decode(pbk)) != 32:
+                raise ValueError
+        except ValueError:
+            errors.append("REALITY public key (pbk) is missing or malformed.")
+        if not re.match(r"^([0-9a-fA-F]{2}){0,8}$", p.get("sid", "")):
+            errors.append(f"REALITY short ID must be 0-16 hex digits: '{p['sid']}'")
+        if net not in ("tcp", "grpc", "xhttp"):
+            errors.append(f"REALITY does not work with the {net} transport.")
+    if flow and (net != "tcp" or sec not in ("tls", "reality")):
+        errors.append(f"Flow '{flow}' needs the tcp transport with TLS or REALITY.")
+    if sec == "tls":
+        if not p["sni"] and _infer_orig_sni(p) == addr:
+            try:
+                ipaddress.ip_address(addr)
+                warnings.append("No SNI: the server is an IP address, so the certificate check will fail.")
+            except ValueError:
+                pass
+        if net in ("ws", "httpupgrade") and "h2" in p["alpn"]:
+            warnings.append("ALPN offers h2, which breaks WebSocket on recent Xray. Use alpn=http/1.1.")
+    if sec == "none" and p["protocol"] == "vless" and p["encryption"] == "none":
+        warnings.append("VLESS without TLS is not encrypted. Recent Xray clients refuse it on public servers.")
+
+    shown = f"[{addr}]" if ":" in addr else addr
     lines = [
         f"  {A.BOLD}{A.CYN}🔍 Proxy Configuration Inspector{A.RST}",
-        f"  ──────────────────────────────────────────",
-        f"  {A.WHT}Protocol:{A.RST}   {A.GRN}{proto}{A.RST}",
-        f"  {A.WHT}Address:{A.RST}    {addr}:{port}",
-        f"  {A.WHT}UUID:{A.RST}       {uuid}",
-        f"  {A.WHT}Network:{A.RST}    {net}",
-        f"  {A.WHT}Security:{A.RST}   {sec.upper()}" + (f" (SNI: {sni})" if sni else ""),
+        "  ──────────────────────────────────────────",
+        f"  {A.WHT}Protocol:{A.RST}   {A.GRN}{p['protocol'].upper()}{A.RST}",
+        f"  {A.WHT}Address:{A.RST}    {_clean(shown)}:{p['port']}",
+        f"  {A.WHT}User ID:{A.RST}    {_clean(p['uuid'])}",
+        f"  {A.WHT}Network:{A.RST}    {_clean(net)}",
+        f"  {A.WHT}Security:{A.RST}   {_clean(sec.upper())}"
+        + (f" (SNI: {_clean(p['sni'])})" if p["sni"] else ""),
     ]
-    if path: lines.append(f"  {A.WHT}Path:{A.RST}       {path}")
-    if pbk: lines.append(f"  {A.WHT}REALITY Pbk:{A.RST} {pbk[:15]}...{pbk[-5:]}")
+    if p["host"]:
+        lines.append(f"  {A.WHT}Host:{A.RST}       {_clean(p['host'])}")
+    if path != "/":
+        lines.append(f"  {A.WHT}Path:{A.RST}       {_clean(path)}")
+    if pbk:
+        lines.append(f"  {A.WHT}REALITY Pbk:{A.RST} {_clean(pbk)}")
     lines.append("  ──────────────────────────────────────────")
-    if warnings:
-        lines.append(f"  {A.YEL}Diagnostics & Warnings:{A.RST}")
-        for w in warnings: lines.append(f"  {w}")
-    else:
-        lines.append(f"  {A.GRN}✅ Syntax Valid: No misconfigurations detected.{A.RST}")
-    return True, "\n".join(lines)
+    lines += [f"  {A.RED}❌ {_clean(e)}{A.RST}" for e in errors]
+    lines += [f"  {A.YEL}⚠️ {_clean(w)}{A.RST}" for w in warnings]
+    if not errors and not warnings:
+        lines.append(f"  {A.GRN}✅ Syntax valid: no misconfigurations detected.{A.RST}")
+    return not errors, "\n".join(lines)
 
 
 def export_telegram_links(results: List[Result], top: int = 50) -> str:
-    """Generate clickable Telegram proxy links for alive results."""
-    lines = ["# Clickable Telegram Proxy Links (MTProto / SOCKS5 Local Tunnels)\n# Assuming local Xray client running on 127.0.0.1:10808\n\nhttps://t.me/socks?server=127.0.0.1&port=10808\ntg://socks?server=127.0.0.1&port=10808\n"]
+    """Telegram proxy links for a client that runs one of the configs locally."""
+    lines = [
+        "# Telegram links for a local SOCKS5 proxy on 127.0.0.1:10808",
+        "# (the default port of v2rayN / v2rayNG). Start one of the nodes below",
+        "# in your client first, then open a link:",
+        "",
+        "https://t.me/socks?server=127.0.0.1&port=10808",
+        "tg://socks?server=127.0.0.1&port=10808",
+        "",
+    ]
     limit = top if top > 0 else len(results)
     for idx, r in enumerate(results[:limit], 1):
-        lines.append(f"# Node {idx}: {r.ip} (Score: {r.score:.1f})\n# VLESS/VMess link: {r.uris[0] if r.uris else 'N/A'}\n")
-    return "\n".join(lines)
+        lines.append(f"# Node {idx}: {r.ip} (score {r.score:.1f})")
+        lines.append(f"# {r.uris[0] if r.uris else 'N/A'}")
+    return "\n".join(lines) + "\n"
+
+
+def _socks5_open(socks_port: int, timeout: float, command: int, host: str, port: int) -> Tuple[socket.socket, Tuple[str, int]]:
+    """SOCKS5 request on the local proxy. Returns (control socket, bound address)."""
+    s = socket.create_connection(("127.0.0.1", socks_port), timeout=timeout)
+    try:
+        def recv_exact(n: int) -> bytes:
+            buf = b""
+            while len(buf) < n:
+                chunk = s.recv(n - len(buf))
+                if not chunk:
+                    raise ConnectionError("SOCKS5 connection closed")
+                buf += chunk
+            return buf
+
+        s.sendall(b"\x05\x01\x00")
+        if recv_exact(2) != b"\x05\x00":
+            raise ConnectionError("SOCKS5 auth refused")
+        name = host.encode("idna")
+        s.sendall(b"\x05" + bytes([command]) + b"\x00\x03" + bytes([len(name)]) + name + port.to_bytes(2, "big"))
+        head = recv_exact(4)
+        if head[1] != 0:
+            raise ConnectionError(f"SOCKS5 error {head[1]}")
+        if head[3] == 1:
+            bound = socket.inet_ntop(socket.AF_INET, recv_exact(4))
+        elif head[3] == 4:
+            bound = socket.inet_ntop(socket.AF_INET6, recv_exact(16))
+        else:
+            bound = recv_exact(recv_exact(1)[0]).decode("latin-1")
+        return s, (bound, int.from_bytes(recv_exact(2), "big"))
+    except BaseException:
+        s.close()
+        raise
 
 
 def test_censorship_probe(socks_port: int, target_host: str = "www.youtube.com") -> bool:
-    """Verify HTTP access through local SOCKS5 proxy."""
+    """Can a commonly blocked site be reached over HTTPS through the proxy?"""
+    for _ in range(2):  # one dropped connection does not mean "blocked"
+        try:
+            s, _addr = _socks5_open(socks_port, 6.0, 1, target_host, 443)
+            with s, _ssl_context(verify=True).wrap_socket(s, server_hostname=target_host) as t:
+                t.sendall(f"HEAD / HTTP/1.1\r\nHost: {target_host}\r\nUser-Agent: Mozilla/5.0\r\n"
+                          "Connection: close\r\n\r\n".encode())
+                return bool(re.match(rb"HTTP/\S+ [23]\d\d", t.recv(512)))
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def test_udp_probe(socks_port: int, server: Tuple[str, int] = ("1.1.1.1", 53)) -> bool:
+    """Does UDP pass through the proxy? Sends a real DNS query and waits for the answer."""
+    query_id = secrets.token_bytes(2)
+    query = query_id + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0acloudflare\x03com\x00\x00\x01\x00\x01"
+    header = b"\x00\x00\x00\x01" + socket.inet_aton(server[0]) + server[1].to_bytes(2, "big")
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(4.0)
-        s.connect(("127.0.0.1", socks_port))
-        s.sendall(b"\x05\x01\x00")
-        if s.recv(2) != b"\x05\x00": return False
-        host = target_host.encode("ascii")
-        req = b"\x05\x01\x00\x03" + bytes([len(host)]) + host + (80).to_bytes(2, "big")
-        s.sendall(req)
-        resp = s.recv(10)
-        if len(resp) < 4 or resp[1] != 0: return False
-        s.sendall(f"HEAD / HTTP/1.1\r\nHost: {target_host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n".encode())
-        hdr = s.recv(512)
-        s.close()
-        return b"HTTP/" in hdr and any(c in hdr[:30] for c in (b"200", b"301", b"302", b"307"))
-    except Exception: return False
+        ctrl, (_, relay_port) = _socks5_open(socks_port, 4.0, 3, "0.0.0.0", 0)
+        with ctrl, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.settimeout(2.0)
+            for _ in range(2):  # UDP may drop a packet
+                u.sendto(header + query, ("127.0.0.1", relay_port))
+                try:
+                    if query_id in u.recv(2048)[:24]:
+                        return True
+                except socket.timeout:
+                    continue
+    except (OSError, ValueError):
+        pass
+    return False
 
 
-def test_udp_probe(socks_port: int) -> bool:
-    """Verify SOCKS5 UDP Associate forwarding."""
+def send_webhook_alert(url: str, st_obj) -> Tuple[bool, str]:
+    """Send scan summary to a Discord or Telegram webhook. Returns (ok, message)."""
+    if isinstance(st_obj, State):
+        mode, total = st_obj.mode, len(st_obj.ips)
+        alive, dead = st_obj.alive_n, st_obj.dead_n
+    else:
+        mode, total = "xray pipeline", len(st_obj.variations)
+        alive = sum(1 for v in st_obj.variations if v.alive)
+        dead = total - alive
+    lines = [f"Mode: {mode}", f"Total tested: {total}", f"Alive: {alive}", f"Dead: {dead}"]
+    if st_obj.best_speed > 0:
+        lines.append(f"Fastest speed: {st_obj.best_speed:.2f} MB/s")
+    if st_obj.interrupted:
+        lines.append("The scan was stopped early.")
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(3.0)
-        s.connect(("127.0.0.1", socks_port))
-        s.sendall(b"\x05\x01\x00")
-        if s.recv(2) != b"\x05\x00": return False
-        s.sendall(b"\x05\x01\x00\x03\x09127.0.0.1\x00\x00")
-        resp = s.recv(10)
-        s.close()
-        return len(resp) >= 4 and resp[1] == 0
-    except Exception: return False
-
-
-def send_webhook_alert(url: str, st_obj):
-    """Send scan summary to Discord or Telegram webhook."""
-    if not url: return
-    alive_n = getattr(st_obj, "alive_n", getattr(st_obj, "alive_count", 0))
-    dead_n = getattr(st_obj, "dead_n", getattr(st_obj, "dead_count", 0))
-    total_n = getattr(st_obj, "total", 0)
-    best_spd = getattr(st_obj, "best_speed", 0.0)
-    mode_str = getattr(st_obj, "mode", "xray_pipeline")
-    desc = f"**cfray Scan Summary**\nMode: {mode_str}\nTotal Tested: {total_n}\nAlive: {alive_n}\nDead: {dead_n}\nFastest Speed: {best_spd:.2f} MB/s\n"
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False, "the webhook URL is malformed"
+    host = (parts.hostname or "").lower()
+    if host.endswith(("discord.com", "discordapp.com")) and parts.path.startswith("/api/"):
+        payload: dict = {"username": "cfray Bot", "embeds": [
+            {"title": "⚡ cfray scan summary", "description": "\n".join(lines), "color": 5814783}]}
+    elif host == "api.telegram.org" and parts.path.startswith("/bot"):
+        payload = {"text": "⚡ cfray scan summary\n" + "\n".join(lines)}
+        if not parts.path.endswith("/sendMessage") or "chat_id=" not in parts.query:
+            return False, "Telegram URL must look like https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<ID>"
+    else:
+        return False, "only Discord webhooks and Telegram bot URLs are supported"
     try:
-        if "discord.com/api/webhooks" in url:
-            payload = {"username": "cfray Bot", "embeds": [{"title": "⚡ cfray Alert", "description": desc, "color": 5814783}]}
-            req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "User-Agent": f"cfray/{VERSION}"})
-            urllib.request.urlopen(req, timeout=5)
-        elif "api.telegram.org/bot" in url:
-            payload = {"text": desc.replace("**", "*"), "parse_mode": "Markdown"}
-            req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "User-Agent": f"cfray/{VERSION}"})
-            urllib.request.urlopen(req, timeout=5)
-    except Exception as e: _dbg(f"Webhook alert failed: {e}")
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={
+            "Content-Type": "application/json", "User-Agent": f"cfray/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+        return True, "alert sent"
+    except Exception as e:
+        # The URL holds a token: never put it in the message or the log
+        reason = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+        _dbg(f"Webhook alert failed: {reason}")
+        return False, reason
 
 
 # ─── Input Helpers ────────────────────────────────────────────────────────
@@ -1670,11 +1966,9 @@ def _flush_stdin():
                 msvcrt.getwch()  # getwch avoids echo
         except OSError:
             pass
-    else:
-        import select
-        fd = sys.stdin.fileno()
-        while select.select([sys.stdin], [], [], 0.0)[0]:
-            os.read(fd, 4096)
+    elif _is_tty():
+        import termios
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
 
 
 def _restore_console_input():
@@ -1704,369 +1998,358 @@ def _restore_console_input():
 # ─── Xray Binary & Process Management ────────────────────────────────────
 
 
+_XRAY_VERSIONS: Dict[str, Tuple[int, ...]] = {}
+
+
+def _xray_version(xray_bin: str) -> Tuple[int, ...]:
+    """(major, minor, patch) of an xray binary, () if it does not run."""
+    if xray_bin not in _XRAY_VERSIONS:
+        m = None
+        try:
+            out = subprocess.run([xray_bin, "version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, timeout=10).stdout
+            m = re.search(rb"\b(\d+)\.(\d+)\.(\d+)\b", out)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        _XRAY_VERSIONS[xray_bin] = tuple(int(x) for x in m.groups()) if m else ()
+    return _XRAY_VERSIONS[xray_bin]
+
+
 def xray_find_binary(custom_path: Optional[str] = None) -> Optional[str]:
-    """Find xray binary. Search order: custom_path > PATH > ~/.cfray/bin/xray."""
-    if custom_path and os.path.isfile(custom_path):
-        return os.path.abspath(custom_path)
+    """Find a working xray binary: custom_path, else PATH, else ~/.cfray/bin/xray.
+
+    A custom_path that does not work is reported and gives None. Callers must
+    then stop: the user asked for that binary, not for another one."""
+    if custom_path:
+        path = os.path.abspath(os.path.expanduser(custom_path))
+        if _xray_version(path):
+            return path
+        why = "is not a working xray program" if os.path.exists(path) else "does not exist"
+        print(f"  Error: --xray-bin {_clean(custom_path)} {why}.")
+        return None
     xray_name = "xray.exe" if sys.platform == "win32" else "xray"
-    found = shutil.which(xray_name)
-    if found:
-        return found
-    local_bin = os.path.join(XRAY_BIN_DIR, xray_name)
-    if os.path.isfile(local_bin):
-        return local_bin
+    for path in (shutil.which(xray_name), os.path.join(XRAY_BIN_DIR, xray_name)):
+        if path and os.path.isfile(path) and _xray_version(path):
+            return path
     return None
+
+
+# (system, machine) -> name in the release files Xray-<name>.zip
+_XRAY_ASSETS = {
+    "linux": {
+        "x86_64": "linux-64", "amd64": "linux-64",
+        "i386": "linux-32", "i486": "linux-32", "i586": "linux-32", "i686": "linux-32",
+        "aarch64": "linux-arm64-v8a", "arm64": "linux-arm64-v8a",
+        "armv8l": "linux-arm32-v7a", "armv7l": "linux-arm32-v7a",
+        "armv6l": "linux-arm32-v6", "armv5tel": "linux-arm32-v5", "armv5tejl": "linux-arm32-v5",
+        "riscv64": "linux-riscv64", "loongarch64": "linux-loong64", "s390x": "linux-s390x",
+        "ppc64": "linux-ppc64", "ppc64le": "linux-ppc64le",
+    },
+    "android": {"aarch64": "android-arm64-v8a", "x86_64": "android-amd64"},
+    "darwin": {"x86_64": "macos-64", "arm64": "macos-arm64-v8a"},
+    "win32": {"amd64": "windows-64", "x86_64": "windows-64", "x86": "windows-32",
+              "arm64": "windows-arm64-v8a"},
+    "freebsd": {"amd64": "freebsd-64", "i386": "freebsd-32", "arm64": "freebsd-arm64-v8a"},
+    "openbsd": {"amd64": "openbsd-64", "i386": "openbsd-32", "arm64": "openbsd-arm64-v8a"},
+}
 
 
 def xray_install() -> Optional[str]:
     """Download xray-core to ~/.cfray/bin/. Returns binary path or None."""
-    os.makedirs(XRAY_BIN_DIR, exist_ok=True)
     machine = _platform.machine().lower()
-    if sys.platform == "win32":
-        if "aarch64" in machine or "arm64" in machine:
-            asset_name = "Xray-windows-arm64-v8a.zip"
-        elif "64" in machine or "amd64" in machine:
-            asset_name = "Xray-windows-64.zip"
-        else:
-            asset_name = "Xray-windows-32.zip"
-    elif sys.platform == "darwin":
-        if "arm" in machine or "aarch64" in machine:
-            asset_name = "Xray-macos-arm64-v8a.zip"
-        else:
-            asset_name = "Xray-macos-64.zip"
-    else:
-        if "aarch64" in machine or "arm64" in machine:
-            asset_name = "Xray-linux-arm64-v8a.zip"
-        elif "arm" in machine:
-            asset_name = "Xray-linux-arm32-v7a.zip"
-        else:
-            asset_name = "Xray-linux-64.zip"
-
-    url = f"https://github.com/XTLS/Xray-core/releases/latest/download/{asset_name}"
-    zip_path = os.path.join(XRAY_BIN_DIR, asset_name)
-
-    print(f"  Downloading {asset_name}...")
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            with open(zip_path, "wb") as f:
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-    except (OSError, ValueError, http.client.HTTPException) as e:
-        print(f"  Download failed: {e}")
-        try:
-            os.remove(zip_path)
-        except OSError:
-            pass
+    asset = _XRAY_ASSETS.get(sys.platform.rstrip("0123456789") if "bsd" in sys.platform
+                             else sys.platform, {}).get(machine)
+    if not asset:
+        print(f"  There is no xray-core download for {sys.platform}/{machine}. "
+              "Install xray yourself and pass its path with --xray-bin.")
         return None
-
-    try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            real_base = os.path.realpath(XRAY_BIN_DIR)
-            for info in zf.infolist():
-                target = os.path.realpath(os.path.join(XRAY_BIN_DIR, info.filename))
-                if target != real_base and not target.startswith(real_base + os.sep):
-                    print(f"  Bad zip entry (path traversal): {info.filename}")
-                    return None
-            zf.extractall(XRAY_BIN_DIR)
-    except (zipfile.BadZipFile, OSError) as e:
-        print(f"  Extract failed: {e}")
-        return None
-    finally:
-        try:
-            os.remove(zip_path)
-        except OSError:
-            pass
 
     xray_name = "xray.exe" if sys.platform == "win32" else "xray"
     bin_path = os.path.join(XRAY_BIN_DIR, xray_name)
-    if sys.platform != "win32":
-        try:
-            os.chmod(bin_path, 0o755)
-        except OSError:
-            pass
-    if os.path.isfile(bin_path):
-        print(f"  Installed to {bin_path}")
-        return bin_path
-    return None
+    url = f"https://github.com/XTLS/Xray-core/releases/latest/download/Xray-{asset}.zip"
+    tmp = ""
+    try:
+        os.makedirs(XRAY_BIN_DIR, exist_ok=True)
+        # Unpack beside the old files and swap at the end: a broken download
+        # must not destroy a working xray
+        tmp = tempfile.mkdtemp(prefix="install_", dir=XRAY_BIN_DIR)
+        zip_path = os.path.join(tmp, "xray.zip")
+        print(f"  Downloading Xray-{asset}.zip...")
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp, open(zip_path, "wb") as f:
+            shutil.copyfileobj(resp, f)
+        with zipfile.ZipFile(zip_path) as zf:
+            names = [n for n in ("geoip.dat", "geosite.dat", "wintun.dll", xray_name)
+                     if n in zf.namelist()]
+            if xray_name not in names:
+                print("  Install failed: the download does not contain xray")
+                return None
+            for name in names:
+                zf.extract(name, tmp)
+        new_bin = os.path.join(tmp, xray_name)
+        os.chmod(new_bin, 0o755)
+        if not _xray_version(new_bin):
+            print("  Install failed: the downloaded xray does not run on this computer")
+            return None
+        for name in names:
+            os.replace(os.path.join(tmp, name), os.path.join(XRAY_BIN_DIR, name))
+    except (OSError, ValueError, http.client.HTTPException, zipfile.BadZipFile,
+            zlib.error, EOFError, RuntimeError) as e:
+        print(f"  Install failed: {e or type(e).__name__}")
+        return None
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    _XRAY_VERSIONS.pop(bin_path, None)
+    print(f"  Installed to {bin_path}")
+    return bin_path
 
 
-def _find_free_ports(base: int, count: int) -> List[int]:
-    """Find `count` free TCP ports starting from `base`."""
-    ports: List[int] = []
-    port = base
-    while len(ports) < count and port <= 65535:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            s.bind(("127.0.0.1", port))
-            ports.append(port)
-        except OSError:
-            pass
-        finally:
-            s.close()
-        port += 1
-    return ports
+_XRAY_LOCK = threading.Lock()
+_XRAY_PORTS: Dict[int, socket.socket] = {}  # SOCKS ports of the running tests
+_XRAY_LIVE: set = set()   # running XrayProcess objects
+
+
+def _reserve_port() -> int:
+    """Reserve a free local port until _release_port(). 0 if none.
+
+    Xray listens with SO_REUSEPORT: two of them on one port both start, and each
+    gets some of the other's connections. So the port must be ours alone. On Linux
+    a bound socket keeps other programs away and still lets our xray in. Elsewhere
+    two running cfrays only start at different ports, by process ID."""
+    with _XRAY_LOCK:
+        for port in range(XRAY_BASE_PORT + os.getpid() % 200 * 100, 65536):
+            if port in _XRAY_PORTS:
+                continue
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                s.close()
+                continue
+            if sys.platform == "linux":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            else:
+                s.close()
+            _XRAY_PORTS[port] = s
+            return port
+    return 0
+
+
+def _release_port(port: int):
+    with _XRAY_LOCK:
+        s = _XRAY_PORTS.pop(port, None)
+    if s:
+        s.close()
+
+
+def _flatten_outbounds(cfg: dict):
+    """Turn settings.vnext into the flat form. Xray 26 no longer accepts vnext."""
+    for ob in cfg.get("outbounds", []):
+        vnext = ob.get("settings", {}).get("vnext")
+        if vnext:
+            user = {k: v for k, v in vnext[0]["users"][0].items() if k != "alterId"}
+            ob["settings"] = {"address": vnext[0]["address"], "port": vnext[0]["port"], **user}
+
+
+def _xray_client_config(config: dict, xray_bin: str, port: int) -> dict:
+    """The config as *xray_bin* wants it, with SOCKS on *port*."""
+    cfg = copy.deepcopy(config)
+    cfg["inbounds"][0]["port"] = port
+    if _xray_version(xray_bin) >= (25, 12):  # both forms work from here up to 26.11
+        _flatten_outbounds(cfg)
+    return cfg
 
 
 class XrayProcess:
-    """Manages a single xray-core subprocess."""
+    """A temporary xray client with its own SOCKS port and config file.
 
-    def __init__(self, binary: str, config_path: str, socks_port: int):
+    run() blocks and belongs in a worker thread; abort() may be called from
+    any other thread to end it early."""
+
+    def __init__(self, binary: str, config: dict):
         self.binary = binary
-        self.config_path = config_path
-        self.socks_port = socks_port
+        self.config = config
+        self.port = 0
+        self.config_path = ""
         self.proc: Optional[subprocess.Popen] = None
-        self.last_error: str = ""
+        self.error = ""
+        self._stopped = False
 
-    def _read_stderr_file(self):
-        """Read last error from stderr temp file (tail)."""
+    def run(self, job):
+        """Start xray, return job(port), clean up. None if xray did not start (see .error)."""
         try:
-            p = self.config_path + ".err"
-            if not os.path.isfile(p):
-                self.last_error = "no-stderr-file"
-                return
-            sz = os.path.getsize(p)
-            if sz == 0:
-                self.last_error = "xray-stderr-empty"
-                return
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                # Read last 32KB to capture debug-level output
-                if sz > 32768:
-                    f.seek(sz - 32768)
-                    f.readline()  # skip partial first line
-                lines = f.read().strip().splitlines()
-            if not lines:
-                self.last_error = f"xray-stderr-{sz}B-no-lines"
-                return
-            # Search backward for meaningful error lines
-            for line in reversed(lines):
-                lo = line.lower()
-                if any(kw in lo for kw in (
-                    "error", "fail", "reject", "refused", "timeout",
-                    "closed", "reset", "eof", "tls:", "dial",
-                    "handshake", "certificate", "invalid")):
-                    self.last_error = line.strip()[-120:]
-                    return
-            # No keyword match — show last non-empty line + file stats
-            self.last_error = f"[{sz}B/{len(lines)}L] {lines[-1].strip()[-80:]}"
-        except OSError:
-            pass
+            return job(self.port) if self._start() else None
+        finally:
+            self.stop()
 
-    def start(self) -> bool:
-        """Start xray process. Returns True if SOCKS5 port becomes reachable."""
-        err_path = self.config_path + ".err"
-        try:
-            err_fd = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            kwargs: dict = {
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.DEVNULL,
-                "stderr": err_fd,
-            }
-            if sys.platform == "win32":
-                kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-            self.proc = subprocess.Popen(
-                [self.binary, "run", "-c", self.config_path],
-                **kwargs,
-            )
-            os.close(err_fd)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            try:
-                os.close(err_fd)
-            except (OSError, UnboundLocalError):
-                pass
+    def _start(self) -> bool:
+        self.port = _reserve_port()
+        if not self.port:
+            self.error = "no free local port"
             return False
-
+        try:
+            os.makedirs(XRAY_TMP_DIR, exist_ok=True)
+            fd, self.config_path = tempfile.mkstemp(prefix="xray_", suffix=".json", dir=XRAY_TMP_DIR)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                cfg = _xray_client_config(self.config, self.binary, self.port)
+                cfg["log"] = {"loglevel": "info"}  # some transports report failures only there
+                json.dump(cfg, f)
+            with open(self.config_path + ".log", "wb") as log, _XRAY_LOCK:
+                if self._stopped:
+                    return False
+                self.proc = subprocess.Popen(
+                    [self.binary, "run", "-c", self.config_path],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log,  # its errors go to stdout
+                    creationflags=0x08000000 if sys.platform == "win32" else 0)  # CREATE_NO_WINDOW
+                _XRAY_LIVE.add(self)
+        except OSError as e:
+            self.error = f"cannot run xray: {e.strerror or e}"
+            return False
         deadline = time.monotonic() + XRAY_CONNECT_TIMEOUT
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                self._read_stderr_file()
-                return False
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                s.settimeout(0.5)
-                s.connect(("127.0.0.1", self.socks_port))
-                s.close()
+        while time.monotonic() < deadline and not self._stopped:
+            if " started" in self._log():
                 return True
-            except (ConnectionRefusedError, socket.timeout, OSError):
-                s.close()
-                time.sleep(0.3)
-        self._read_stderr_file()
-        self.stop()
+            if self.proc.poll() is not None:
+                self.error = self._log_error() or f"xray exited with code {self.proc.returncode}"
+                return False
+            time.sleep(0.03)
+        self.error = "xray did not start in time"
         return False
 
-    def stop(self):
-        """Terminate xray process and cleanup."""
-        if self.proc:
-            self._read_stderr_file()
-            try:
+    def _log(self) -> str:
+        try:
+            with open(self.config_path + ".log", encoding="utf-8", errors="replace") as f:
+                return f.read(200_000)
+        except OSError:
+            return ""
+
+    def _log_error(self) -> str:
+        """Why xray failed. Warnings do not count: most are deprecation notices."""
+        for line in reversed(self._log().splitlines()):
+            if ("[Warning]" in line or "context canceled" in line or "closed pipe" in line
+                    or not re.search(r"[Ff]ailed to |\[Error\]|^panic:", line)):
+                continue
+            m = re.search(r": (\d{3}) [^>]*> websocket: bad handshake", line)
+            if m:
+                return f"ws-{m.group(1)}"
+            # "a > b > [c > reason] > common/retry: ...": the innermost part is the reason
+            text = line.split("] > common/retry")[0].split(" > ")[-1]
+            text = re.sub(r'.*desc = "|(Get|Post) "[^"]*": |transport: Error while dialing: ', "", text)
+            text = re.sub(r"^(common/retry: \[)?[\w-]+(/[\w-]+)+: ", "", text)
+            return _clean(text).strip(' "')[:160]
+        return ""
+
+    def abort(self):
+        """Make run() return soon. Does not wait."""
+        with _XRAY_LOCK:
+            self._stopped = True
+            if self.proc:
                 self.proc.terminate()
-            except OSError:
-                pass
+
+    def stop(self):
+        """End xray, remember its error, remove its files and free the port."""
+        self.abort()
+        if self.proc:
             try:
                 self.proc.wait(timeout=3)
-            except (subprocess.TimeoutExpired, OSError):
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.error = self.error or self._log_error()
+        if self.config_path:
+            for path in (self.config_path, self.config_path + ".log"):
                 try:
-                    self.proc.kill()
+                    os.remove(path)
                 except OSError:
                     pass
-                try:
-                    self.proc.wait(timeout=2)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-            self.proc = None
+        with _XRAY_LOCK:
+            _XRAY_LIVE.discard(self)
+        _release_port(self.port)
 
-    def cleanup(self):
-        """Remove temp config and stderr files."""
-        for p in (self.config_path, self.config_path + ".err"):
-            try:
-                if os.path.isfile(p):
-                    os.remove(p)
-            except OSError:
-                pass
+
+def _stop_all_xray():
+    for xp in list(_XRAY_LIVE):
+        xp.stop()
+
+
+atexit.register(_stop_all_xray)
 
 
 # ─── SOCKS5 Speed Test (stdlib only) ───────────────────────────────────────
 
 
+def _socks_download(
+    socks_port: int, host: str, path: str, size: int, timeout: float,
+) -> Tuple[float, float, float, str]:
+    """HTTPS download through the local SOCKS proxy. Connecting and downloading
+    may take *timeout* seconds each. Returns (connect_ms, ttfb_ms, MB/s, error)."""
+    connect_ms = ttfb_ms = -1.0
+    t0 = time.monotonic()
+
+    def recv(sock, until: float) -> bytes:
+        left = until - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("timed out")
+        sock.settimeout(left)
+        return sock.recv(65536)
+
+    try:
+        raw, _ = _socks5_open(socks_port, timeout, 1, host, 443)
+        with raw, _ssl_context(verify=True).wrap_socket(raw, server_hostname=host) as tls:
+            connect_ms = (time.monotonic() - t0) * 1000
+            tls.sendall(f"GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\n"
+                        f"Range: bytes=0-{size - 1}\r\n\r\n".encode())
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = recv(tls, t0 + timeout)
+                if not chunk or len(buf) > 65536:
+                    return connect_ms, -1, 0, "no valid HTTP answer"
+                buf += chunk
+            head, _, body = buf.partition(b"\r\n\r\n")
+            m = re.match(rb"HTTP/\S+ (\d{3})", head)
+            code = m.group(1).decode() if m else "?"
+            if code not in ("200", "206"):
+                return connect_ms, -1, 0, f"http:{code}"
+            start = last = time.monotonic()
+            ttfb_ms = (start - t0) * 1000 - connect_ms
+
+            first = total = len(body)
+            slow = False
+            while total < size:
+                try:
+                    chunk = recv(tls, start + timeout)
+                except socket.timeout:
+                    # Out of time is fine for a slow link, not for a stalled one
+                    slow = time.monotonic() - last < 3
+                    break
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                total += len(chunk)
+                last = time.monotonic()
+            if total < size * 0.9 and not slow:
+                return connect_ms, ttfb_ms, 0, f"incomplete:{total}"
+            took = max(last - start, 0.001)
+            return connect_ms, ttfb_ms, max(total - first, 1) / 1_000_000 / took, ""
+    except socket.timeout:
+        return connect_ms, -1, 0, "timeout"
+    except (ConnectionError, ssl.SSLEOFError):
+        return connect_ms, -1, 0, "closed by the server"
+    except (OSError, ValueError) as e:
+        return connect_ms, -1, 0, _clean(str(e))[:80] or type(e).__name__
+
+
 def _xray_speed_test_blocking(
     socks_port: int, size: int, timeout: float,
 ) -> Tuple[float, float, float, str]:
-    """Blocking SOCKS5 + TLS + HTTP download. Returns (connect_ms, ttfb_ms, speed_mbps, error)."""
-    sock = None
-    tls_sock = None
-    try:
-        t0 = time.monotonic()
-
-        # 1) Connect to SOCKS5 proxy
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect(("127.0.0.1", socks_port))
-
-        def _recv_exact(s, n):
-            """Receive exactly n bytes from socket."""
-            buf = bytearray()
-            while len(buf) < n:
-                chunk = s.recv(n - len(buf))
-                if not chunk:
-                    raise ConnectionError("connection closed during recv")
-                buf.extend(chunk)
-            return bytes(buf)
-
-        # SOCKS5 handshake (no auth)
-        sock.sendall(b"\x05\x01\x00")
-        resp = _recv_exact(sock, 2)
-        if resp != b"\x05\x00":
-            return -1, -1, 0, f"socks5-auth:{resp.hex()}"
-
-        # SOCKS5 CONNECT to speed.cloudflare.com:443
-        host = SPEED_HOST.encode("ascii")
-        req = b"\x05\x01\x00\x03" + bytes([len(host)]) + host + (443).to_bytes(2, "big")
-        sock.sendall(req)
-        head = _recv_exact(sock, 4)
-        if head[1] != 0:
-            return -1, -1, 0, f"socks5-connect:{head[1]}"
-        atyp = head[3]
-        if atyp == 1:
-            _recv_exact(sock, 6)
-        elif atyp == 3:
-            dlen = _recv_exact(sock, 1)[0]
-            _recv_exact(sock, dlen + 2)
-        elif atyp == 4:
-            _recv_exact(sock, 18)
-        else:
-            return -1, -1, 0, f"socks5-bad-atyp:{atyp}"
-
-        # 2) TLS upgrade
-        ctx = ssl.create_default_context()
-        tls_sock = ctx.wrap_socket(sock, server_hostname=SPEED_HOST)
-        sock = None  # tls_sock now owns the socket
-        connect_ms = (time.monotonic() - t0) * 1000
-
-        # 3) HTTP request
-        http_req = (
-            f"GET {SPEED_PATH}?bytes={size} HTTP/1.0\r\n"
-            f"Host: {SPEED_HOST}\r\n"
-            f"User-Agent: Mozilla/5.0\r\n\r\n"
-        ).encode()
-        tls_sock.sendall(http_req)
-
-        # Read headers
-        hbuf = b""
-        hdr_deadline = time.monotonic() + timeout
-        while b"\r\n\r\n" not in hbuf:
-            if time.monotonic() > hdr_deadline:
-                return connect_ms, -1, 0, "hdr-timeout"
-            ch = tls_sock.recv(4096)
-            if not ch:
-                return connect_ms, -1, 0, "empty-headers"
-            hbuf += ch
-            if len(hbuf) > 65536:
-                return connect_ms, -1, 0, "hdr-too-big"
-
-        sep_idx = hbuf.index(b"\r\n\r\n") + 4
-        htxt = hbuf[:sep_idx].decode("latin-1", errors="replace")
-        body0 = hbuf[sep_idx:]
-
-        status_parts = htxt.split("\r\n")[0].split(None, 2)
-        status_code = status_parts[1] if len(status_parts) >= 2 else ""
-        if status_code not in ("200", "206"):
-            return connect_ms, -1, 0, f"http:{status_code}"
-
-        ttfb_ms = (time.monotonic() - t0) * 1000 - connect_ms
-
-        # 4) Download body (seed with body bytes already in header buffer)
-        dl_start = time.monotonic()
-        dl_deadline = dl_start + timeout
-        total = len(body0)
-        while True:
-            try:
-                if time.monotonic() > dl_deadline:
-                    break
-                ch = tls_sock.recv(65536)
-                if not ch:
-                    break
-                total += len(ch)
-            except socket.timeout:
-                break
-            except ssl.SSLWantReadError:
-                continue
-            except (OSError, ssl.SSLError):
-                break
-
-        dl_t = time.monotonic() - dl_start
-        if total < min(size * 0.05, 4096):
-            return connect_ms, ttfb_ms, 0, f"incomplete:{total}"
-        mbps = (total / 1_000_000) / dl_t if dl_t > 0.001 else 0
-        return connect_ms, ttfb_ms, mbps, ""
-
-    except socket.timeout:
-        return -1, -1, 0, "timeout"
-    except (OSError, ssl.SSLError) as e:
-        return -1, -1, 0, str(e)[:60]
-    finally:
-        if tls_sock:
-            try:
-                tls_sock.close()
-            except OSError:
-                pass
-        if sock:
-            try:
-                sock.close()
-            except OSError:
-                pass
-
-
-async def xray_speed_test(
-    socks_port: int, size: int, timeout: float,
-) -> Tuple[float, float, float, str]:
-    """Async wrapper: runs blocking SOCKS5 speed test in executor."""
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(
-        None, _xray_speed_test_blocking, socks_port, size, timeout,
-    )
+    """Download *size* bytes through the local SOCKS proxy. Returns (connect_ms, ttfb_ms, MB/s, error)."""
+    result = _socks_download(socks_port, SPEED_HOST, f"{SPEED_PATH}?bytes={size}", size, timeout)
+    if result[3] == "http:429":
+        # The speed host limits requests per address. That says nothing about the proxy.
+        result = _socks_download(socks_port, *CDN_FALLBACK, size, timeout)
+    return result
 
 
 # ─── Python-native VLESS-over-WS speed test ───────────────────────────────
@@ -2074,8 +2357,7 @@ async def xray_speed_test(
 
 def _ws_frame_encode(data: bytes, opcode: int = 0x02) -> bytes:
     """Encode a masked WebSocket binary frame (client->server)."""
-    import secrets as _sec
-    mask = _sec.token_bytes(4)
+    mask = secrets.token_bytes(4)
     masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
     length = len(data)
     if length <= 125:
@@ -2087,659 +2369,255 @@ def _ws_frame_encode(data: bytes, opcode: int = 0x02) -> bytes:
     return header + mask + masked
 
 
-class _WsFrameParser:
-    """Incremental WebSocket frame parser for server->client (unmasked) frames."""
-    __slots__ = ('_buf',)
-
-    def __init__(self, initial: bytes = b""):
-        self._buf = bytearray(initial)
-
-    def feed(self, data: bytes) -> None:
-        self._buf.extend(data)
-
-    def next_frame(self) -> Optional[Tuple[int, bytes]]:
-        """Extract next complete frame. Returns (opcode, payload) or None."""
-        buf = self._buf
-        if len(buf) < 2:
-            return None
-        opcode = buf[0] & 0x0F
-        masked = bool(buf[1] & 0x80)
-        plen = buf[1] & 0x7F
-        off = 2
-        if plen == 126:
-            if len(buf) < 4:
-                return None
-            plen = int.from_bytes(buf[2:4], 'big')
-            off = 4
-        elif plen == 127:
-            if len(buf) < 10:
-                return None
-            plen = int.from_bytes(buf[2:10], 'big')
-            off = 10
-        if masked:
-            if len(buf) < off + 4:
-                return None
-            off += 4
-        if len(buf) < off + plen:
-            return None
-        payload = bytes(buf[off:off + plen])
-        if masked:
-            mask_key = bytes(buf[off - 4:off])
-            payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
-        del self._buf[:off + plen]
-        return (opcode, payload)
-
-    @property
-    def buffered(self) -> int:
-        return len(self._buf)
+class _TunnelError(Exception):
+    """The native VLESS test failed; the text is the reason."""
 
 
-def _extract_vless_ws_params(config_json: dict) -> Optional[dict]:
-    """Extract VLESS-over-WS params from xray config JSON.
+async def _ws_read_frame(reader: asyncio.StreamReader) -> Tuple[int, bytes]:
+    """Read one WebSocket frame. Returns (opcode, payload)."""
+    b0, b1 = await reader.readexactly(2)
+    length = b1 & 0x7F
+    if length >= 126:
+        length = int.from_bytes(await reader.readexactly(2 if length == 126 else 8), "big")
+    if length > 16 * 1024 * 1024:
+        raise _TunnelError("ws-frame-too-big")
+    mask = await reader.readexactly(4) if b1 & 0x80 else b""
+    data = await reader.readexactly(length)
+    if mask:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return b0 & 0x0F, data
 
-    Returns dict with ip, port, uuid, sni, host, path, security -- or None
-    if this config is not a VLESS+WS combination.
-    """
-    outbounds = config_json.get("outbounds", [])
-    if not outbounds:
+
+def _vless_ws_params(config_json: dict) -> Optional[dict]:
+    """Connection details if the Python tunnel can test this xray config, else None.
+
+    It speaks plain VLESS over WebSocket. Fragments, flows and VLESS encryption
+    need the real xray."""
+    out = config_json["outbounds"][0]
+    stream = out["streamSettings"]
+    if (out["protocol"] != "vless" or stream["network"] != "ws"
+            or stream["security"] not in ("tls", "none") or "sockopt" in stream):
         return None
-    out = outbounds[0]
-    if out.get("protocol") != "vless":
+    server = out["settings"]["vnext"][0]
+    user = server["users"][0]
+    if user.get("flow") or user["encryption"] != "none":
         return None
-    stream = out.get("streamSettings", {})
-    if stream.get("network") not in ("ws", "websocket"):
-        return None
-    vnext = out.get("settings", {}).get("vnext", [{}])
-    if not vnext:
-        return None
-    vnext0 = vnext[0]
-    users = vnext0.get("users", [{}])
-    if not users:
-        return None
-    ws = stream.get("wsSettings", {})
-    tls = stream.get("tlsSettings", {})
-    security = stream.get("security", "none")
     return {
-        "ip": vnext0.get("address", ""),
-        "port": int(vnext0.get("port", 443)),
-        "uuid": users[0].get("id", ""),
-        "sni": tls.get("serverName", ""),
-        "host": ws.get("headers", {}).get("Host", "") or ws.get("host", ""),
-        "path": ws.get("path", "/"),
-        "security": security,
+        "ip": server["address"],
+        "port": server["port"],
+        "id": user["id"],
+        "tls": stream["security"] == "tls",
+        "sni": stream.get("tlsSettings", {}).get("serverName", ""),
+        "host": stream["wsSettings"]["host"],
+        "path": stream["wsSettings"]["path"],
     }
 
 
-async def _vless_ws_read_tunnel(
-    reader: asyncio.StreamReader, wsp: _WsFrameParser,
-    vless_hdr_done: bool, timeout: float = 5.0,
-) -> Tuple[bytes, bool, bool, str]:
-    """Read next non-empty data chunk from VLESS tunnel.
+async def _vless_ws_exchange(params: dict) -> Tuple[float, float]:
+    """Fetch a small page through a VLESS+WS tunnel. Returns (connect_ms, ttfb_ms).
 
-    Strips WS framing and VLESS response header automatically.
-    Loops internally until real data arrives or the connection closes.
+    The page is on cp.cloudflare.com:80, because server routing rules often
+    block speed.cloudflare.com."""
+    writer = None
+    t0 = time.monotonic()
+    try:
+        host = params["host"]
+        if re.search(r"[\s\x00-\x1f\x7f]", host):
+            raise _TunnelError("bad host name")
+        user_id = _vless_id_bytes(params["id"])
+        tls = {"ssl": _ssl_context(True, ("http/1.1",)), "server_hostname": params["sni"]} if params["tls"] else {}
+        reader, writer = await asyncio.open_connection(params["ip"], params["port"], **tls)
 
-    Returns (data, vless_hdr_done, closed, reason).
-    - data: decapsulated tunnel bytes (non-empty unless closed)
-    - vless_hdr_done: updated flag
-    - closed: True if connection ended
-    - reason: error description when closed (empty string otherwise)
-    """
-    while True:
-        frame = wsp.next_frame()
-        if frame is not None:
-            op, payload = frame
+        path = urllib.parse.quote("/" + params["path"].lstrip("/"), safe="/?&=%:@!$'()*+,;~")
+        key = base64.b64encode(secrets.token_bytes(16)).decode()
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\n"
+                     "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                     f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+        head = await reader.readuntil(b"\r\n\r\n")
+        m = re.match(rb"HTTP/\S+ (\d{3})", head)
+        if not m or m.group(1) != b"101":
+            raise _TunnelError(f"ws-{m.group(1).decode() if m else 'no-http'}")
+        connect_ms = (time.monotonic() - t0) * 1000
+
+        # version 0, ID, no addons, TCP, port 80, domain name, then the request itself
+        dest = b"cp.cloudflare.com"
+        writer.write(_ws_frame_encode(
+            b"\x00" + user_id + b"\x00\x01" + (80).to_bytes(2, "big") + b"\x02" + bytes([len(dest)]) + dest
+            + b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: " + dest + b"\r\nConnection: close\r\n\r\n"))
+
+        buf = b""
+        got_header = False
+        ttfb_ms = -1.0
+        while True:
+            op, data = await _ws_read_frame(reader)
             if op == 8:
-                cc = int.from_bytes(payload[:2], 'big') \
-                    if len(payload) >= 2 else 0
-                return b"", vless_hdr_done, True, f"ws-close:{cc}"
+                raise _TunnelError(f"ws-close:{int.from_bytes(data[:2], 'big')}")
             if op not in (0, 2):
                 continue
-            # Strip VLESS v0 response header from first data frame
-            if not vless_hdr_done:
-                if len(payload) >= 2 and payload[0] == 0x00:
-                    addon_len = payload[1]
-                    payload = payload[2 + addon_len:]
-                    vless_hdr_done = True
-                elif payload:
-                    return (b"", vless_hdr_done, True,
-                            f"vless-bad:{payload[:6].hex()}")
-                else:
-                    continue  # empty frame, keep reading
-            # Skip empty payloads (e.g. VLESS header was in its own frame)
-            if not payload:
+            buf += data
+            if not got_header and len(buf) >= 2:  # VLESS answer: version, addon length, addons
+                if buf[0] != 0:
+                    raise _TunnelError(f"vless-bad:{buf[:6].hex()}")
+                if len(buf) >= 2 + buf[1]:
+                    buf = buf[2 + buf[1]:]
+                    got_header = True
+            if not got_header or b"\r\n\r\n" not in buf:
+                if len(buf) > 65536:
+                    raise _TunnelError("probe-too-big")
                 continue
-            return payload, vless_hdr_done, False, ""
-
-        # Need more data from network
-        try:
-            chunk = await asyncio.wait_for(
-                reader.read(65536), timeout=timeout)
-        except asyncio.TimeoutError:
-            return b"", vless_hdr_done, True, "tunnel-timeout"
-        except (OSError, ssl.SSLError) as e:
-            return b"", vless_hdr_done, True, f"tunnel:{str(e)[:30]}"
-        if not chunk:
-            return b"", vless_hdr_done, True, "tunnel-eof"
-        wsp.feed(chunk)
-
-
-async def _vless_ws_speed_test(
-    ip: str, port: int, sni: str, host: str, ws_path: str,
-    uuid_str: str, size: int, timeout: float,
-    security: str = "tls",
-) -> Tuple[float, float, float, str]:
-    """Python-native VLESS-over-WS speed test -- no xray binary needed.
-
-    Two modes based on download size:
-    - Quick probe (<=200KB): HTTP to cp.cloudflare.com:80 through tunnel.
-      No inner TLS. Proves tunnel works and measures latency.
-    - Speed test (>200KB): HTTPS to speed.cloudflare.com:443 with
-      inner TLS via ssl.MemoryBIO. Full throughput measurement.
-
-    Returns (connect_ms, ttfb_ms, speed_mbps, error).
-    """
-    import secrets as _sec
-    import uuid as _uuid_mod
-    writer = None
-    try:
-        t0 = time.monotonic()
-
-        # -- 1. Outer connection (TLS or plain) --
-        if security == "tls":
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(ip, port, ssl=ctx,
-                                        server_hostname=sni),
-                timeout=6.0)
-        else:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(ip, port),
-                timeout=6.0)
-
-        # -- 2. WebSocket upgrade --
-        ws_key = base64.b64encode(_sec.token_bytes(16)).decode()
-        ws_req = (
-            f"GET {ws_path} HTTP/1.1\r\n"
-            f"Host: {host}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {ws_key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        ).encode()
-        writer.write(ws_req)
-        await writer.drain()
-
-        # Read HTTP 101 response
-        hdr_buf = b""
-        hdr_end = time.monotonic() + 6.0
-        while b"\r\n\r\n" not in hdr_buf:
-            if time.monotonic() > hdr_end:
-                return -1, -1, 0, "ws-hdr-timeout"
-            chunk = await asyncio.wait_for(reader.read(4096), timeout=4.0)
-            if not chunk:
-                return -1, -1, 0, "ws-eof"
-            hdr_buf += chunk
-            if len(hdr_buf) > 16384:
-                return -1, -1, 0, "ws-hdr-overflow"
-
-        sep = hdr_buf.index(b"\r\n\r\n") + 4
-        hdr_txt = hdr_buf[:sep].decode("latin-1", errors="replace")
-        m = re.search(r'HTTP/\S+\s+(\d{3})', hdr_txt)
-        ws_status = m.group(1) if m else ""
-        if ws_status != "101":
-            return -1, -1, 0, f"ws-{ws_status or 'no-resp'}"
-
-        extra = hdr_buf[sep:]
-        connect_ms = (time.monotonic() - t0) * 1000
-        uuid_bytes = _uuid_mod.UUID(uuid_str).bytes
-
-        # -- HTTP probe to cp.cloudflare.com:80 (no inner TLS) --
-        # Always use cp.cloudflare.com -- speed.cloudflare.com is commonly
-        # blocked by VLESS server routing rules.
-        dest = b"cp.cloudflare.com"
-        http_req = (
-            b"GET /cdn-cgi/trace HTTP/1.1\r\n"
-            b"Host: cp.cloudflare.com\r\n"
-            b"Connection: close\r\n\r\n"
-        )
-        vless_payload = (
-            b'\x00' + uuid_bytes + b'\x00'
-            + b'\x01' + (80).to_bytes(2, 'big')
-            + b'\x02' + bytes([len(dest)]) + dest
-            + http_req
-        )
-        writer.write(_ws_frame_encode(vless_payload))
-        await writer.drain()
-
-        # Read VLESS response + HTTP data directly from WS frames
-        wsp = _WsFrameParser(extra)
-        vless_hdr_done = False
-        http_hdr_done = False
-        http_buf = b""
-        body_total = 0
-        ttfb_ms = -1.0
-        dl_deadline = time.monotonic() + timeout + 3.0
-
-        while time.monotonic() < dl_deadline:
-            tun_data, vless_hdr_done, closed, _reason = \
-                await _vless_ws_read_tunnel(
-                    reader, wsp, vless_hdr_done, timeout=6.0)
-            if closed:
-                if not http_hdr_done:
-                    return connect_ms, -1, 0, _reason or "probe-closed"
-                break
-            if not tun_data:
-                continue
-
-            if not http_hdr_done:
-                http_buf += tun_data
-                if b"\r\n\r\n" in http_buf:
-                    h_sep = http_buf.index(b"\r\n\r\n") + 4
-                    h_line = http_buf[:h_sep].decode(
-                        "latin-1", errors="replace")
-                    h_parts = h_line.split("\r\n")[0].split(None, 2)
-                    h_code = h_parts[1] if len(h_parts) >= 2 else ""
-                    if h_code not in ("200", "204"):
-                        return connect_ms, -1, 0, f"probe-http:{h_code}"
-                    ttfb_ms = ((time.monotonic() - t0) * 1000
-                               - connect_ms)
-                    body_total = len(http_buf) - h_sep
-                    http_hdr_done = True
-            else:
-                body_total += len(tun_data)
-                # /cdn-cgi/trace is small (~300B) -- done once we have it
-                if body_total > 50:
-                    break
-
-        if not http_hdr_done:
-            return connect_ms, -1, 0, "probe-no-response"
-
-        dl_t = (time.monotonic() - t0) - (connect_ms / 1000)
-        mbps = (body_total / 1_000_000) / dl_t if dl_t > 0.001 else 0.01
-        # Ensure non-zero speed so config is marked alive
-        return connect_ms, ttfb_ms, max(mbps, 0.001), ""
-
-    except asyncio.TimeoutError:
-        return -1, -1, 0, "timeout"
-    except asyncio.CancelledError:
-        return -1, -1, 0, "cancelled"
-    except (OSError, ssl.SSLError) as e:
-        return -1, -1, 0, str(e)[:60]
-    except Exception as e:
-        return -1, -1, 0, f"{type(e).__name__}:{str(e)[:40]}"
+            head, _, body = buf.partition(b"\r\n\r\n")
+            if ttfb_ms < 0:
+                ttfb_ms = (time.monotonic() - t0) * 1000 - connect_ms
+                m = re.match(rb"HTTP/\S+ (\d{3})", head)
+                if not m or m.group(1) != b"200":
+                    raise _TunnelError(f"probe-http:{m.group(1).decode() if m else '?'}")
+            if len(body) > 50:  # the page has about 300 bytes
+                return connect_ms, ttfb_ms
+    except asyncio.IncompleteReadError:
+        raise _TunnelError("closed by the server") from None
+    except asyncio.LimitOverrunError:
+        raise _TunnelError("ws-header-too-big") from None
+    except ssl.SSLCertVerificationError as e:
+        raise _TunnelError(f"tls-cert: {e.verify_message}") from None
+    except (OSError, ValueError) as e:  # ValueError: SNI or ID that cannot be sent
+        raise _TunnelError(_clean(str(e)) or type(e).__name__) from None
     finally:
         if writer:
-            try:
-                writer.close()
-            except OSError:
-                pass
+            writer.transport.abort()
+
+
+async def _vless_ws_test(params: dict, timeout: float) -> Tuple[float, float, str]:
+    """Test a VLESS+WS tunnel without xray. Returns (connect_ms, ttfb_ms, error).
+
+    This measures latency only. *timeout* covers the whole test."""
+    try:
+        connect_ms, ttfb_ms = await asyncio.wait_for(_vless_ws_exchange(params), timeout)
+        return connect_ms, ttfb_ms, ""
+    except asyncio.TimeoutError:
+        return -1, -1, "timeout"
+    except _TunnelError as e:
+        return -1, -1, str(e)[:80]
 
 
 # ─── Variation Generation ─────────────────────────────────────────────────
 
 
-def generate_xray_variations(
-    uri: str,
-    snis: Optional[List[str]],
-    frag_preset: str,
-    base_port: int,
-    clean_ips: Optional[List[str]] = None,
-) -> List[XrayVariation]:
-    """Generate IP x SNI x fragment combinations from a single URI.
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
 
-    When clean_ips is provided, each IP is tested with each SNI/fragment combo.
-    The original config IP is always tested first.
-    """
-    parsed = None
-    if uri.strip().startswith("vless://"):
-        parsed = parse_vless_full(uri)
-    elif uri.strip().startswith("vmess://"):
-        parsed = parse_vmess_full(uri)
-    if not parsed:
-        return []
 
-    if not snis:
-        snis = [_infer_orig_sni(parsed) or parsed.get("address", "")]
-
-    fragments = XRAY_FRAG_PRESETS.get(frag_preset, XRAY_FRAG_PRESETS["all"])
-    orig_addr = parsed["address"]
-
-    # Always prepend the original SNI/host so the base config is tested first
-    orig_sni = _infer_orig_sni(parsed)
-    # Ensure host is set so SNI rotation doesn't change the WS Host header
-    if not parsed.get("host") and orig_sni:
-        parsed["host"] = orig_sni
-    if orig_sni and parsed.get("security") not in ("none", "", "reality"):
-        snis = [s for s in snis if s != orig_sni]
-        snis.insert(0, orig_sni)
-
-    # REALITY: SNI is cryptographically bound to public key, don't rotate
-    if parsed.get("security") == "reality":
-        snis = [parsed.get("sni") or (snis[0] if snis else "")]
-
-    # No TLS / REALITY: SNI is meaningless or crypto-bound -- don't rotate
-    # Also nothing to fragment (tlshello fragmentation is meaningless or breaks REALITY)
-    # XTLS-Vision manages its own packet flow -- fragments break it
-    if parsed.get("security") in ("none", "", "reality"):
-        if parsed.get("security") != "reality":
-            snis = [_infer_orig_sni(parsed) or parsed.get("address", "")]
-        fragments = [None]
-    elif parsed.get("flow", "").startswith("xtls-rprx-vision"):
-        fragments = [None]
-
-    # Build list of IPs to test: original first, then clean IPs
-    ips_to_test = [orig_addr]
-    if clean_ips:
-        for ip in clean_ips:
-            if ip != orig_addr and ip not in ips_to_test:
-                ips_to_test.append(ip)
-
-    # When testing multiple IPs, limit SNIs/frags to keep total manageable
-    if len(ips_to_test) > 1:
-        # For multi-IP: top 8 SNIs x 2 frags x N IPs
-        snis = snis[:8]
-        if len(fragments) > 2:
-            fragments = [fragments[0], fragments[-1]]  # none + heaviest
-
-    # Guard: cap variations so base_port + idx stays in valid port range
-    max_variations = max(1, 65535 - base_port)
-    total_combos = len(ips_to_test) * len(snis) * len(fragments)
-    if total_combos > max_variations:
-        per_ip = max(1, max_variations // len(ips_to_test))
-        snis = snis[:max(1, per_ip // max(1, len(fragments)))]
-
-    variations: List[XrayVariation] = []
-    idx = 0
-    for ip in ips_to_test:
-        for sni in snis:
-            for fi, frag in enumerate(fragments):
-                if base_port + idx > 65535:
-                    break
-                frag_label = "none" if frag is None else f"{frag.get('length', '?')}"
-                ip_short = ip if ip == orig_addr else ip
-                tag = f"{ip_short}|{sni}|{frag_label}"
-                config_json = build_xray_config(
-                    parsed, sni, frag, base_port + idx,
-                    address_override=ip,
-                )
-                # Build result URI with the tested IP as address
-                _p = copy.copy(parsed)
-                _p["address"] = ip
-                result_uri = _build_uri(_p, sni, tag)
-                variations.append(XrayVariation(
-                    tag=tag,
-                    sni=sni,
-                    fragment=frag,
-                    config_json=config_json,
-                    source_uri=uri,
-                    result_uri=result_uri,
-                ))
-                idx += 1
-
-    return variations
+def _make_variation(
+    parsed: dict, source_uri: str, ip: str, port: int, sni: str,
+    fragment: Optional[dict] = None, label: str = "",
+) -> XrayVariation:
+    """Put another endpoint, SNI and fragment into a config. *label* names what else differs."""
+    p = dict(parsed, address=ip, port=port)
+    tag = f"{_endpoint(ip, port)}|{sni}|{fragment['length'] if fragment else 'none'}"
+    if label:
+        tag += f"|{label}"
+    return XrayVariation(
+        tag=tag, sni=sni, fragment=fragment, source_uri=source_uri,
+        config_json=build_xray_config(p, sni, fragment, XRAY_BASE_PORT),
+        result_uri=_build_uri(p, sni, tag),
+        address=ip, port=port, net=p["type"], mode=p.get("mode") or "")
 
 
 def generate_pipeline_variations(
     parsed: dict,
     source_uri: str,
-    working_ips: List[str],
-    sni_pool: List[str],
+    ips: List[str],
+    snis: List[str],
     frag_preset: str,
-    transport_variants: List[str],
-    base_port: int,
     max_total: int = 200,
-    max_snis_per_ip: int = 10,
-    ip_ports: Optional[dict] = None,
+    ip_ports: Optional[Dict[str, List[int]]] = None,
+    tested: Tuple[tuple, ...] = (),
 ) -> List[XrayVariation]:
-    """Generate xray variations for proven working IPs with budget control.
+    """Variations of one config on many endpoints, most promising first.
 
-    Budget math distributes max_total across IPs x ports x transports x SNIs x frags.
-    ip_ports: optional {ip: [port1, port2, ...]} for multi-port variations.
-    Reuses build_xray_config(), switch_transport(), and URI builders.
-    """
-    if not working_ips or not parsed:
-        return []
+    Every endpoint gets the first kind of variation before any gets the second,
+    so a small max_total still covers all of them. Keys in *tested* are skipped."""
+    # Only a ClientHello of our own can be split, and XTLS Vision must not be
+    can_split = parsed["security"] == "tls" and not (parsed.get("flow") or "").startswith("xtls-rprx-vision")
+    fragments = XRAY_FRAG_PRESETS[frag_preset] if can_split else [None]
+    net, mode = parsed["type"], parsed.get("mode") or "auto"
 
-    _sec = parsed.get("security") or "none"
-    _flow = parsed.get("flow") or ""
-    _no_tls = _sec in ("none", "")
-    _is_reality = _sec == "reality"
-    _is_vision = _flow.startswith("xtls-rprx-vision")
-    _orig_port = int(parsed.get("port", 443))
+    # (config, SNI, fragment, label)
+    kinds = [(parsed, sni, frag, "") for frag in fragments for sni in snis]
+    if net == "xhttp":
+        kinds += [(dict(parsed, mode=m), snis[0], fragments[0], m)
+                  for m in ("auto", "packet-up", "stream-up", "stream-one") if m != mode]
 
-    # Ensure host is set before SNI rotation -- if empty, rotating SNIs
-    # would change the WS/HTTP Host header (build_xray_config falls back
-    # to sni when host is empty).  Set it to the original SNI so the
-    # Host stays constant regardless of which SNI is being tested.
-    orig_sni = _infer_orig_sni(parsed)
-    if not parsed.get("host") and orig_sni:
-        parsed = dict(parsed)  # don't mutate caller's dict
-        parsed["host"] = orig_sni
-
-    # Build SNI list -- use helper that handles CDN fronting correctly
-    # CF enforces zone matching: SNI must be in the same CF zone as the
-    # Host header.  The host domain is therefore ALWAYS a valid SNI and
-    # should appear first.  orig_sni (address domain) may be a *different*
-    # zone (domain-fronting configs), so it goes second.
-    if _is_reality:
-        effective_snis = [parsed.get("sni") or orig_sni or ""]
-    elif _no_tls:
-        effective_snis = [orig_sni or parsed.get("address", "")]
-    else:
-        effective_snis = []
-        # Host domain first -- guaranteed same-zone as what CF routes by
-        _host = parsed.get("host", "")
-        if _host:
-            try:
-                ipaddress.ip_address(_host)
-            except (ValueError, TypeError):
-                # host is a domain (not IP) -> include it
-                effective_snis.append(_host)
-        # Original SNI second (may be different zone -- works for base config)
-        if orig_sni and orig_sni not in effective_snis:
-            effective_snis.append(orig_sni)
-        for s in sni_pool:
-            if s not in effective_snis:
-                effective_snis.append(s)
-
-    # Build fragment list
-    if _no_tls or _is_reality or _is_vision:
-        fragments = [None]
-    else:
-        fragments = XRAY_FRAG_PRESETS.get(frag_preset, XRAY_FRAG_PRESETS["all"])
-
-    # Build transport list: original + variants
-    transport_configs = [("orig", parsed)]
-    if not _is_reality and not _no_tls:
-        for tv in transport_variants:
-            orig_type = parsed.get("type") or parsed.get("net") or "tcp"
-            if tv != orig_type:
-                switched = switch_transport(parsed, tv)
-                if switched:
-                    transport_configs.append((tv, switched))
-
-    # xhttp mode variations: test different modes for xhttp/splithttp configs
-    _orig_net = parsed.get("type") or parsed.get("net") or "tcp"
-    _xhttp_modes: List[str] = []
-    if _orig_net in ("xhttp", "splithttp"):
-        _orig_mode = parsed.get("mode", "auto") or "auto"
-        for _m in ["auto", "packet-up", "stream-up", "stream-down"]:
-            if _m != _orig_mode:
-                _xhttp_modes.append(_m)
-
-    # Budget: distribute max_total across IPs x ports x SNIs x frags x transports
-    # With empty sni_pool, effective_snis has just host + orig_sni (1-2 entries).
-    # Budget goes mostly to IPs x fragments.
-    n_ips = len(working_ips)
-    n_transports = len(transport_configs)
-    n_frags = len(fragments)
-    # Count total port variants per IP
-    _avg_ports = 1
-    if ip_ports:
-        _total_ports = sum(len(ip_ports.get(ip, [_orig_port])) for ip in working_ips)
-        _avg_ports = max(1, _total_ports // n_ips)
-    per_ip = max(1, max_total // n_ips)
-    per_port = max(1, per_ip // _avg_ports)
-    # SNIs get the full per-port budget -- fragments divide what's left per SNI
-    snis_budget = max(1, min(max_snis_per_ip, per_port,
-                             len(effective_snis)))
-    n_frags_eff = max(1, per_port // max(1, snis_budget))
-    fragments = fragments[:n_frags_eff]
-    # Cap transports to fit remaining budget
-    _t_budget = max(1, per_port // max(1, snis_budget * n_frags_eff))
-    transport_configs = transport_configs[:_t_budget]
-    effective_snis = effective_snis[:snis_budget]
-
-    _dbg(f"[gen_vars] n_ips={n_ips} max_total={max_total} per_ip={per_ip} "
-         f"per_port={per_port} snis_budget={snis_budget} n_frags={n_frags_eff} "
-         f"transports={len(transport_configs)} effective_snis={len(effective_snis)} "
-         f"expected={n_ips * snis_budget * n_frags_eff * len(transport_configs)}")
-
-    variations: List[XrayVariation] = []
-    idx = 0
-
-    def _add_variation(ip: str, srv_port: int, t_name: str, t_parsed: dict,
-                       sni: str, frag, mode_label: str = "") -> bool:
-        """Add one variation. Returns False if budget exhausted."""
-        nonlocal idx
-        if base_port + idx > 65535 or len(variations) >= max_total:
-            return False
-        t_type = t_parsed.get("type") or t_parsed.get("net") or "tcp"
-        frag_label = "none" if frag is None else f"{frag.get('length', '?')}"
-        t_label = t_type if t_name != "orig" else ""
-        port_label = f":{srv_port}" if srv_port != 443 else ""
-        tag = f"{ip}{port_label}|{sni}|{frag_label}"
-        if t_label:
-            tag += f"|{t_label}"
-        if mode_label:
-            tag += f"|{mode_label}"
-
-        _p = copy.copy(t_parsed)
-        _p["address"] = ip
-        _p["port"] = srv_port
-
-        config_json = build_xray_config(
-            _p, sni, frag, base_port + idx,
-            address_override=ip,
-        )
-        result_uri = _build_uri(_p, sni, tag)
-
-        variations.append(XrayVariation(
-            tag=tag, sni=sni, fragment=frag,
-            config_json=config_json,
-            source_uri=source_uri,
-            result_uri=result_uri,
-        ))
-        idx += 1
-        return True
-
-    for ip in working_ips:
-        ports = ip_ports.get(ip, [_orig_port]) if ip_ports else [_orig_port]
-        for srv_port in ports:
-            for t_name, t_parsed in transport_configs:
-                for sni in effective_snis:
-                    for frag in fragments:
-                        if not _add_variation(ip, srv_port, t_name, t_parsed,
-                                              sni, frag):
-                            break
-                        # xhttp mode variations: test other modes on first frag only
-                        if _xhttp_modes and frag is None:
-                            t_type = t_parsed.get("type") or t_parsed.get("net") or "tcp"
-                            if t_type in ("xhttp", "splithttp"):
-                                for _m in _xhttp_modes:
-                                    _mp = copy.copy(t_parsed)
-                                    _mp["mode"] = _m
-                                    if not _add_variation(ip, srv_port, t_name, _mp,
-                                                          sni, frag, _m):
-                                        break
-                    if len(variations) >= max_total:
-                        break
-                if len(variations) >= max_total:
-                    break
-            if len(variations) >= max_total:
-                break
-        if len(variations) >= max_total:
-            break
-
-    return variations
+    seen = set(tested)
+    out: List[XrayVariation] = []
+    for config, sni, frag, label in kinds:
+        for ip in ips:
+            for port in (ip_ports or {}).get(ip) or [parsed["port"]]:
+                if len(out) >= max_total:
+                    return out
+                var = _make_variation(config, source_uri, ip, port, sni, frag, label)
+                if var.key not in seen:
+                    seen.add(var.key)
+                    out.append(var)
+    return out
 
 
-def expand_custom_ips(raw_input: str) -> List[str]:
-    """Expand user input (IPs, CIDRs, or file path) into a list of individual IPs.
+def expand_custom_ips(raw_input: str) -> Tuple[List[str], str]:
+    """Read IPs and networks from text or from a file.
 
-    Accepts:
-      - Single IPs: "1.2.3.4"
-      - CIDR notation: "104.16.0.0/24"
-      - Comma-separated mix: "1.2.3.4, 10.0.0.0/30"
-      - File path (one IP/CIDR per line)
-    Returns deduplicated list of IPs (max 6666 to avoid memory issues).
-    """
-    MAX_IPS = 6666
-    entries: List[str] = []
-
-    # Check if input is a file path
-    raw = raw_input.strip()
-    if os.path.isfile(raw):
+    Entries are separated by spaces, commas, semicolons or lines; '#' starts a
+    comment and a port ('1.2.3.4:443') is ignored. Returns (unique IPs, note);
+    the note says what was left out, '' if nothing."""
+    max_ips = 6666
+    raw = raw_input.strip().strip("'\"")
+    path = os.path.expanduser(raw)
+    if "\0" not in path and os.path.isfile(path):
         try:
-            with open(raw, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        entries.append(line)
-        except OSError:
-            pass
-    else:
-        # Comma or newline separated
-        for part in raw.replace("\n", ",").split(","):
-            part = part.strip()
-            if part:
-                entries.append(part)
+            raw = _read_text(path)
+        except OSError as e:
+            return [], f"cannot read the file: {e.strerror}"
 
-    seen: set = set()
-    result: List[str] = []
-    for entry in entries:
-        try:
-            # Try as single IP first
-            ip = ipaddress.IPv4Address(entry)
-            if str(ip) not in seen:
-                seen.add(str(ip))
-                result.append(str(ip))
-        except ValueError:
-            try:
-                # Try as CIDR
-                net = ipaddress.IPv4Network(entry, strict=False)
-                for host in net.hosts():
-                    if len(result) >= MAX_IPS:
-                        break
-                    s = str(host)
-                    if s not in seen:
-                        seen.add(s)
-                        result.append(s)
-            except ValueError:
+    found: Dict[str, None] = {}
+    skipped = cut = 0
+    for line in raw.splitlines():
+        for entry in re.split(r"[\s,;]+", line.split("#", 1)[0]):
+            if not entry:
                 continue
-        if len(result) >= MAX_IPS:
-            break
-    return result
+            m = re.fullmatch(r"\[([0-9a-fA-F:.]+)\](?::\d+)?|(\d+\.\d+\.\d+\.\d+):\d+", entry)
+            try:
+                net = ipaddress.ip_network(m.group(1) or m.group(2) if m else entry, strict=False)
+            except ValueError:
+                skipped += 1
+                continue
+            # hosts() of a single address is empty on Python 3.8
+            for ip in [net.network_address] if net.num_addresses == 1 else net.hosts():
+                if len(found) >= max_ips and str(ip) not in found:
+                    cut += 1
+                    break
+                found[str(ip)] = None
+    notes = []
+    if skipped:
+        notes.append(f"{skipped} entr{'y' if skipped == 1 else 'ies'} skipped (not an IP or network)")
+    if cut:
+        notes.append(f"only the first {max_ips} IPs are used")
+    return list(found), "; ".join(notes)
 
 
 # ─── Xray Testing & Pipeline ─────────────────────────────────────────────
 
 
 def _xray_calc_scores(xst: XrayTestState):
-    """Calculate scores for xray variations."""
-    for v in xst.variations:
-        if not v.alive:
-            v.score = 0
-            continue
-        cms = v.connect_ms if v.connect_ms >= 0 else 1000
-        tms = v.ttfb_ms if v.ttfb_ms >= 0 else 1000
-        lat = max(0.0, 100.0 - cms / 10.0)
-        ttfb = max(0.0, 100.0 - tms / 5.0)
-        if v.native_tested or v.speed_mbps < 0.01:
-            # Native VLESS test: no real speed data, score on latency only
+    """Score the working variations, all by the same formula."""
+    alive = [v for v in xst.variations if v.alive]
+    # The native test measures no speed. With such rows in the list, compare latency only
+    latency_only = any(v.native_tested for v in alive)
+    for v in alive:
+        lat = max(0.0, 100.0 - v.connect_ms / 10.0)
+        ttfb = max(0.0, 100.0 - v.ttfb_ms / 5.0)
+        if latency_only:
             v.score = round(lat * 0.55 + ttfb * 0.45, 1)
         else:
             spd = min(100.0, v.speed_mbps * 20.0)
@@ -2747,833 +2625,690 @@ def _xray_calc_scores(xst: XrayTestState):
 
 
 async def _test_single_variation(
-    var: XrayVariation, xray_bin: str, size: int, timeout: float, xst: Optional[XrayTestState] = None,
+    var: XrayVariation, xray_bin: str,
+    size: int = XRAY_QUICK_SIZE, timeout: float = XRAY_QUICK_TIMEOUT,
 ) -> bool:
-    """Test one XrayVariation via Python-native VLESS or xray SOCKS5.
+    """Test one variation and store the result in it. Returns True if it works.
 
-    For VLESS+WS configs without fragments, uses a direct Python tunnel
-    (TLS->WS->VLESS->HTTP) which avoids xray binary issues.
-    Falls back to xray SOCKS5 proxy for all other protocols.
+    Plain VLESS+WS is tested by a tunnel in Python, everything else through xray."""
+    params = _vless_ws_params(var.config_json)
+    if params:
+        var.native_tested = True
+        var.connect_ms, var.ttfb_ms, var.error = await _vless_ws_test(params, timeout)
+        var.alive = not var.error
+        return var.alive
 
-    Mutates var in place (alive, connect_ms, ttfb_ms, speed_mbps, error).
-    Returns True if alive (mbps > 0).
-    """
-    # -- Try Python-native VLESS test for ALL VLESS+WS configs --
-    # Even for fragment variations: if the SNI/IP doesn't work without
-    # fragments (e.g. CF returns 403), it won't work with fragments either
-    # (fragments only affect DPI, not CF routing). This avoids falling
-    # through to the xray binary which has SSL issues.
-    params = _extract_vless_ws_params(var.config_json)
-    if params and params["uuid"]:
-        connect_ms, ttfb_ms, mbps, err = await _vless_ws_speed_test(
-            ip=params["ip"], port=params["port"],
-            sni=params["sni"] or params["host"],
-            host=params["host"] or params["sni"],
-            ws_path=params["path"],
-            uuid_str=params["uuid"],
-            size=size, timeout=timeout,
-            security=params["security"],
-        )
-        var.connect_ms = connect_ms
-        if mbps > 0:
-            var.alive = True
-            var.native_tested = True
-            var.ttfb_ms = ttfb_ms
-            var.speed_mbps = mbps
-            return True
-        else:
-            # For fragment variations: native test proves connectivity.
-            # If it fails, no point trying xray binary (same CF routing).
-            var.error = err or "no-data"
-            return False
+    def job(port: int) -> Tuple[float, float, float, str]:
+        answer = _xray_speed_test_blocking(port, size, timeout)
+        if answer[0] < 0:
+            time.sleep(0.2)  # xray logs the reason a moment after it closes the connection
+        return answer
 
-    # -- Fallback: xray SOCKS5 proxy test --
-    loop = asyncio.get_running_loop()
-    os.makedirs(XRAY_TMP_DIR, exist_ok=True)
-
-    ports = _find_free_ports(XRAY_BASE_PORT, 1)
-    if not ports:
-        var.error = "no-free-port"
-        return False
-    port = ports[0]
-
-    test_cfg = copy.deepcopy(var.config_json)
-    test_cfg["inbounds"][0]["port"] = port
-
-    config_path = os.path.join(XRAY_TMP_DIR, f"xray_{port}.json")
+    xp = XrayProcess(xray_bin, var.config_json)
     try:
-        _fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(_fd, "w", encoding="utf-8") as f:
-            json.dump(test_cfg, f)
-    except OSError as e:
-        var.error = f"write-cfg:{str(e)[:30]}"
-        try:
-            os.remove(config_path)
-        except OSError:
-            pass
-        return False
-
-    xp = XrayProcess(xray_bin, config_path, port)
-    try:
-        if not await loop.run_in_executor(None, xp.start):
-            var.error = xp.last_error[:40] if xp.last_error else "xray-start-fail"
-            return False
-
-        connect_ms, ttfb_ms, mbps, err = await xray_speed_test(
-            port, size, timeout,
-        )
-        var.connect_ms = connect_ms
-        if mbps > 0:
-            var.alive = True
-            var.ttfb_ms = ttfb_ms
-            var.speed_mbps = mbps
-            if xst and getattr(xst, "check_censorship", False):
-                var.censorship_ok = await loop.run_in_executor(None, test_censorship_probe, port)
-            if xst and getattr(xst, "check_udp", False):
-                var.udp_ok = await loop.run_in_executor(None, test_udp_probe, port)
-            return True
-        else:
-            _py_err = err or "no-data"
-            # Stop xray FIRST so it flushes all output to .err file
-            xp.stop()
-            xp._read_stderr_file()
-            if xp.last_error:
-                var.error = xp.last_error[:60]
-            else:
-                var.error = _py_err
-            return False
+        result = await asyncio.get_running_loop().run_in_executor(None, xp.run, job)
     finally:
-        xp.stop()  # safe to call twice
-        xp.cleanup()
+        xp.abort()  # ends the thread early when this task is cancelled
+    if result is None:
+        var.error = xp.error
+        return False
+    var.connect_ms, var.ttfb_ms, speed, err = result
+    if err:
+        # xray knows why there is no tunnel; once there is one, its log is only noise
+        var.error = err if var.connect_ms >= 0 else xp.error or err
+        return False
+    var.speed_mbps = speed
+    var.alive = True
+    return True
+
+
+async def _run_limited(jobs: list, limit: int):
+    """Await coroutines, at most *limit* at a time. None is left running after an error or cancel."""
+    sem = asyncio.Semaphore(limit)
+
+    async def one(job):
+        async with sem:
+            return await job
+
+    tasks = [asyncio.ensure_future(one(j)) for j in jobs]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for j in jobs:
+            j.close()  # those that never started
+
+
+def _explain_error(err: str, sni: str) -> str:
+    """Plain words for the error of a test."""
+    m = re.match(r"(?:ws|probe-http|http|cf-origin|bad status code)[-:](\d{3})\b", err)
+    code = m.group(1) if m else ""
+    if code in ("403", "421"):
+        return f"HTTP {code}: Cloudflare refuses this SNI and Host, or the domain is not on Cloudflare"
+    if code in ("502", "520", "521", "522", "523", "525", "526", "530"):
+        return f"HTTP {code}: Cloudflare cannot reach your server"
+    if err.startswith("ws-") and code:
+        return f"HTTP {code} instead of a WebSocket: check path, host and server"
+    if err.startswith("bad status") and code:
+        return f"HTTP {code} from the server: check path, host and mode"
+    if err.startswith("tls-cert") or "failed to verify certificate" in err:
+        return f"the certificate is not valid for {sni} ({err.split(': ', 1)[-1]})"
+    if "REALITY: processed invalid" in err:
+        return "the REALITY key, short ID or SNI is wrong, or xray is older than the server"
+    if err.startswith(("ws-close", "closed by", "vless-bad")):
+        return f"the server closed the tunnel ({err}): check the user ID"
+    return err
+
+
+def _set_stage(xst: XrayTestState, name: str, status: str, label: str = ""):
+    for stage in xst.pipeline_stages:
+        if stage["name"] == name:
+            stage["status"] = status
+    if label:
+        xst.phase_label = label
+
+
+async def _run_variations(xst: XrayTestState, variations: List[XrayVariation], limit: int):
+    """Test variations; each is added to the results as soon as it is done."""
+    xst.total, xst.done_count = len(variations), 0
+
+    async def one(var: XrayVariation):
+        await _test_single_variation(var, xst.xray_bin)
+        xst.variations.append(var)
+        xst.done_count += 1
+
+    await _run_limited([one(v) for v in variations], limit)
+
+
+async def _xray_refusal(xst: XrayTestState, var: XrayVariation) -> str:
+    """Warning if xray does not accept a config that the tunnel in Python passed, else ""."""
+    xp = XrayProcess(xst.xray_bin, var.config_json)
+    try:
+        started = await asyncio.get_running_loop().run_in_executor(None, xp.run, lambda port: True)
+    finally:
+        xp.abort()
+    if started:
+        return ""
+    version = ".".join(map(str, _xray_version(xst.xray_bin)))
+    return f"The server works, but Xray {version} refuses this config: {xp.error}"
+
+
+async def _pipeline_preflight(xst: XrayTestState, parsed: dict, uri: str, sni: str) -> str:
+    """Try the config on one edge and warn about problems. Returns the SNI to use."""
+    port, tls = parsed["port"], parsed["security"] == "tls"
+    ip = parsed["address"] if _is_ip(parsed["address"]) else _CF_PREFLIGHT_IPS[0]
+    xst.phase_label = f"Checking {sni}:{port}..."
+    lat, is_cf, err = await _tls_probe(ip, sni, 5.0, True, port, tls=tls)
+    if lat <= 0 and tls:
+        # Address and Host can be two domains (fronting); the other one may get through
+        for alt in (parsed["host"], parsed["address"]):
+            if alt and alt != sni and not _is_ip(alt):
+                lat2, is_cf2, err2 = await _tls_probe(ip, alt, 5.0, True, port)
+                if lat2 > 0 and is_cf2:
+                    sni, lat, is_cf, err = alt, lat2, is_cf2, err2
+
+    params = _vless_ws_params(_make_variation(parsed, uri, ip, port, sni).config_json)
+    if params and lat > 0:
+        # A WebSocket server rightly answers 400 or 404 to the plain request above
+        err = (await _vless_ws_test(params, XRAY_QUICK_TIMEOUT))[2]
+        if err:
+            xst.preflight_warning = _explain_error(err, sni)
+    elif lat <= 0:
+        xst.preflight_warning = f"No {'TLS ' if tls else ''}connection to {_endpoint(ip, port)} as {sni} ({err})"
+    elif not is_cf:
+        xst.preflight_warning = f"{_endpoint(ip, port)} does not answer like Cloudflare"
+    elif re.match(r"cf-origin-(403|421|5)", err):
+        xst.preflight_warning = _explain_error(err, sni)
+    return sni
+
+
+async def _pipeline_ip_scan(xst: XrayTestState, pcfg: PipelineConfig, sni: str):
+    """Stage 1: fill live_ips and live_ip_ports with the endpoints that answer."""
+    parsed = pcfg.parsed
+    address, port = parsed["address"], parsed["port"]
+    if parsed["security"] == "reality":
+        # Only this server can work, and it answers as the site it imitates
+        ips, ports, validate = [address], [port], False
+    else:
+        ips = list(dict.fromkeys([address, *(pcfg.custom_ips or CF_TEST_IPS)]))
+        ports = list(dict.fromkeys(pcfg.probe_ports or [port]))
+        sni, validate = SPEED_HOST, True
+        outside = sum(1 for ip in pcfg.custom_ips if not _is_cf_address(ip))
+        if outside * 2 > len(pcfg.custom_ips) and not xst.preflight_warning:
+            xst.preflight_warning = f"{outside} of {len(pcfg.custom_ips)} custom IPs are outside Cloudflare's ranges"
+
+    port_text = f"port{'s' if len(ports) > 1 else ''} {', '.join(map(str, ports))}"
+    xst.total, xst.done_count = len(ips) * len(ports), 0
+    _set_stage(xst, "ip_scan", "active", f"Scanning {len(ips)} IPs on {port_text}...")
+    best: Dict[str, float] = {}
+
+    async def probe(ip: str, p: int):
+        lat, is_cf, _ = await _tls_probe(ip, sni, 4.0, validate, p, tls=parsed["security"] != "none")
+        xst.done_count += 1
+        if lat > 0 and is_cf:
+            best[ip] = min(lat, best.get(ip, lat))
+            xst.live_ip_ports.setdefault(ip, []).append(p)
+
+    await _run_limited([probe(ip, p) for ip in ips for p in ports], min(200, max(50, xst.total // 20)))
+    xst.live_ips = sorted(best.items(), key=lambda x: x[1])
+    if xst.live_ips:
+        _set_stage(xst, "ip_scan", "done")
+    elif not validate:
+        _set_stage(xst, "ip_scan", "failed", f"The server {_endpoint(address, port)} does not answer")
+    else:
+        _set_stage(xst, "ip_scan", "failed", f"No Cloudflare IP answers on {port_text}: "
+                   + ("check your IP list and ports" if pcfg.custom_ips else "check your network"))
+
+
+async def _pipeline_stages(xst: XrayTestState, pcfg: PipelineConfig):
+    parsed = dict(pcfg.parsed)
+    tls = parsed["security"] == "tls"
+    sni = _infer_orig_sni(parsed)
+    if not parsed["host"] and parsed["type"] != "tcp":
+        parsed["host"] = sni  # must stay the same when the SNI changes
+    address, port = parsed["address"], parsed["port"]
+
+    if parsed["security"] != "reality":
+        sni = await _pipeline_preflight(xst, parsed, pcfg.uri, sni)
+    await _pipeline_ip_scan(xst, pcfg, sni)
+    if not xst.live_ips:
+        return
+
+    # -- Stage 2: the config as it is, on every live IP --
+    _set_stage(xst, "base_test", "active", "Testing your config on the live IPs...")
+    ips = [ip for ip, _ in xst.live_ips[:pcfg.max_stage2_ips]]
+    if address not in ips:
+        ips.insert(0, address)
+    base = []
+    for ip in ips:
+        ports = xst.live_ip_ports.get(ip) or [port]
+        base.append(_make_variation(parsed, pcfg.uri, ip, port if port in ports else ports[0], sni))
+    await _run_variations(xst, base, 10)
+    if tls and not xst.alive_count:
+        for alt in dict.fromkeys([parsed["host"], address, SPEED_HOST, "dash.cloudflare.com", "chatgpt.com"]):
+            if alt and alt != sni and not _is_ip(alt):
+                xst.phase_label = f"Trying the SNI {alt}..."
+                await _run_variations(xst, [_make_variation(parsed, pcfg.uri, address, port, alt)], 1)
+                if xst.alive_count:
+                    sni = alt
+                    break
+    working = sorted((v for v in xst.variations if v.alive), key=lambda v: v.connect_ms)
+    xst.working_ips = list(dict.fromkeys(v.address for v in working))
+    notes = [xst.preflight_warning]
+    if working:  # it works, whatever the first check said
+        notes = [await _xray_refusal(xst, working[0]) if working[0].native_tested else ""]
+    if pcfg.custom_ips and len(xst.live_ips) > pcfg.max_stage2_ips:
+        notes.append(f"Only the {pcfg.max_stage2_ips} fastest of the {len(xst.live_ips)} IPs that answer were tested")
+    xst.preflight_warning = ". ".join(filter(None, notes))
+    _set_stage(xst, "base_test", "done" if working else "failed")
+
+    # -- Stage 3: other settings. If nothing works yet, fragments may still get through --
+    snis = [sni]
+    if tls:
+        # Cloudflare wants an SNI from the zone of the Host, so that one comes first
+        snis += [s for s in dict.fromkeys([parsed["host"], _infer_orig_sni(parsed)])
+                 if s and s != sni and not _is_ip(s)]
+    more = generate_pipeline_variations(
+        parsed, pcfg.uri, xst.working_ips or [ip for ip, _ in xst.live_ips[:20]],
+        snis, pcfg.frag_preset,
+        pcfg.max_expansion, xst.live_ip_ports, tuple(v.key for v in xst.variations))
+    if more:
+        _set_stage(xst, "expansion", "active", "Testing other settings...")
+        await _run_variations(xst, more, 20)
+        _set_stage(xst, "expansion", "done")
+    else:
+        _set_stage(xst, "expansion", "skipped")
+
+    # -- Extra checks, on the rows that will be exported --
+    best = _best_variations(xst, xst.keep)
+    if best and (xst.check_udp or xst.check_censorship):
+        xst.total, xst.done_count = len(best), 0
+        _set_stage(xst, "checks", "active", "Checking UDP and blocked sites...")
+        await _run_limited([_check_variation(xst, v) for v in best], 5)
+        _set_stage(xst, "checks", "done")
+
+
+async def _check_variation(xst: XrayTestState, var: XrayVariation):
+    """Try UDP and a commonly blocked site through a working variation."""
+    def job(port: int) -> Tuple[Optional[bool], Optional[bool]]:
+        return (test_udp_probe(port) if xst.check_udp else None,
+                test_censorship_probe(port) if xst.check_censorship else None)
+
+    xp = XrayProcess(xst.xray_bin, var.config_json)
+    try:
+        var.udp_ok, var.censorship_ok = await asyncio.get_running_loop().run_in_executor(
+            None, xp.run, job) or (None, None)
+    finally:
+        xp.abort()
+    if xp.error and var.udp_ok is None and var.censorship_ok is None:
+        xst.message = f"Checks failed: {xp.error}"
+    xst.done_count += 1
+
+
+def _best_variations(xst: XrayTestState, top: int = 0) -> List[XrayVariation]:
+    """The best working variation of each endpoint, best first (top 0 = all).
+
+    One without a fragment is preferred, because a URI cannot carry fragments."""
+    _xray_calc_scores(xst)
+    best: Dict[tuple, XrayVariation] = {}
+    for v in sorted((v for v in xst.variations if v.alive), key=lambda v: (bool(v.fragment), -v.score)):
+        best.setdefault((v.address, v.port), v)
+    rows = sorted(best.values(), key=lambda v: -v.score)
+    return rows[:top] if top > 0 else rows
 
 
 async def xray_pipeline_test(xst: XrayTestState, pcfg: PipelineConfig):
-    """Progressive 3-stage pipeline for xray proxy testing.
+    """Progressive pipeline for testing one proxy config.
 
-    Stage 1: IP Scan       -- TLS probe CF_TEST_IPS + original IP (~10s)
-    Stage 2: Base Test     -- Real xray test with original config on live IPs (~30-60s)
-    Stage 3: Expansion     -- SNI + fragment + transport variations on working IPs (~2-3 min)
+    Stage 1: IP Scan    -- which Cloudflare IPs answer
+    Stage 2: Base Test  -- the config as it is, on the live IPs
+    Stage 3: Expansion  -- fragments, SNIs and modes on the working IPs
     """
-    xst.pipeline_mode = True
     xst.start_time = time.monotonic()
-    os.makedirs(XRAY_TMP_DIR, exist_ok=True)
-    # Clean stale temp configs
-    for stale in globmod.glob(os.path.join(XRAY_TMP_DIR, "xray_*.json")):
+    if xst.check_udp or xst.check_censorship:
+        xst.pipeline_stages.append({"name": "checks", "label": "Extra Checks", "status": "pending"})
+    # Left over after a crash. Younger files may belong to a second cfray
+    for stale in globmod.glob(os.path.join(XRAY_TMP_DIR, "xray_*.json*")):
         try:
-            os.remove(stale)
+            if time.time() - os.path.getmtime(stale) > 86400:
+                os.remove(stale)
         except OSError:
             pass
 
-    orig_addr = pcfg.parsed.get("address", "")
-    orig_sni = _infer_orig_sni(pcfg.parsed) or "speed.cloudflare.com"
-    orig_port = int(pcfg.parsed.get("port", 443))
-    _sec = pcfg.parsed.get("security") or "none"
-    _is_reality = _sec == "reality"
-    _no_tls = _sec in ("none", "")
-    _is_cf = _is_cf_address(orig_addr)
-    if not _is_cf and not _is_reality and not _no_tls:
-        _is_cf = _resolve_is_cf(orig_addr)
-
-    # Auto-detect: find alternative SNI to try if primary fails
-    # With new _infer_orig_sni, orig_sni is the address domain for CDN
-    # fronting configs; the host domain becomes the fallback (and vice versa).
-    _alt_sni = ""
-    if not _is_reality and not _no_tls:
-        _host = pcfg.parsed.get("host", "")
-        _av = pcfg.parsed.get("address", "")
-        _addr_is_domain = False
-        try:
-            ipaddress.ip_address(_av)
-        except (ValueError, TypeError):
-            _addr_is_domain = bool(_av)
-        # Pick an alternative that differs from orig_sni
-        if _host and _host != orig_sni:
-            _alt_sni = _host
-        elif _addr_is_domain and _av != orig_sni:
-            _alt_sni = _av
-
-    # -- Pre-flight: verify server and auto-detect SNI mode --
-    if not _is_reality and not _no_tls and orig_addr:
-        _pf_addr = orig_addr
-        try:
-            ipaddress.ip_address(orig_addr)
-        except (ValueError, TypeError):
-            if _CF_PREFLIGHT_IPS:
-                _pf_addr = _CF_PREFLIGHT_IPS[0]
-
-        xst.phase_label = f"Pre-flight: checking {orig_sni}:{orig_port}..."
-        pf_lat, pf_is_cf, pf_err = await _tls_probe(
-            _pf_addr, orig_sni, timeout=5.0, validate=True, port=orig_port)
-        xst.preflight_is_cf = pf_is_cf if pf_lat > 0 else None
-
-        # Only switch SNI if the TLS connection itself completely failed.
-        if _alt_sni and pf_lat <= 0:
-            xst.phase_label = f"Pre-flight: trying {_alt_sni}..."
-            pf2_lat, pf2_is_cf, pf2_err = await _tls_probe(
-                _pf_addr, _alt_sni, timeout=5.0, validate=True,
-                port=orig_port)
-            if pf2_lat > 0 and pf2_is_cf and not pf2_err.startswith(
-                    "cf-origin-"):
-                # Alternative SNI works -- switch
-                orig_sni = _alt_sni
-                _alt_sni = ""
-                xst.preflight_is_cf = True
-                pf_lat, pf_is_cf, pf_err = pf2_lat, pf2_is_cf, pf2_err
-
-        # Set warnings based on final pre-flight result
-        if pf_lat <= 0:
-            xst.preflight_warning = (
-                f"Server {orig_sni}:{orig_port} unreachable")
-        elif not pf_is_cf:
-            xst.preflight_warning = (
-                f"TLS OK but HTTP validation inconclusive for {orig_sni} "
-                f"(origin may only accept WebSocket)")
-        elif pf_err.startswith("cf-origin-"):
-            _pf_code = pf_err.split('-')[-1]
-            if _pf_code == "403":
-                _pf_hint = "domain may not be on Cloudflare"
-            elif _pf_code in ("521", "522", "523"):
-                _pf_hint = "origin server is down or unreachable"
-            elif _pf_code in ("502", "520", "530"):
-                _pf_hint = "origin DNS or routing error"
-            else:
-                _pf_hint = "server may be down or misconfigured"
-            xst.preflight_warning = (
-                f"CF edge OK but HTTP {_pf_code} -- {_pf_hint}")
-
-        # -- VLESS tunnel probe: test WS upgrade + VLESS handshake --
-        _ws_net = pcfg.parsed.get("type") or pcfg.parsed.get("net") or "tcp"
-        _ws_host = pcfg.parsed.get("host") or orig_sni
-        _ws_path = pcfg.parsed.get("path") or "/"
-        _uuid_str = pcfg.parsed.get("uuid", "")
-        if pf_lat > 0 and _ws_net in ("ws", "websocket") and _uuid_str:
-            xst.phase_label = f"Pre-flight: testing VLESS tunnel..."
-            _vless_diag = ""
-            try:
-                _ws_ip = _pf_addr
-                _ws_ctx = ssl.create_default_context()
-                _ws_ctx.check_hostname = False
-                _ws_ctx.verify_mode = ssl.CERT_NONE
-                _ws_r, _ws_w = await asyncio.wait_for(
-                    asyncio.open_connection(
-                        _ws_ip, orig_port, ssl=_ws_ctx,
-                        server_hostname=orig_sni),
-                    timeout=5.0)
-                # Step 1: WebSocket upgrade
-                import secrets as _secrets
-                _ws_key = base64.b64encode(_secrets.token_bytes(16)).decode()
-                _ws_req = (
-                    f"GET {_ws_path} HTTP/1.1\r\n"
-                    f"Host: {_ws_host}\r\n"
-                    f"Upgrade: websocket\r\n"
-                    f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Key: {_ws_key}\r\n"
-                    f"Sec-WebSocket-Version: 13\r\n\r\n"
-                )
-                _ws_w.write(_ws_req.encode())
-                await _ws_w.drain()
-
-                # Read HTTP response -- must find \r\n\r\n boundary
-                _hdr_buf = b""
-                _hdr_deadline = time.monotonic() + 5.0
-                while b"\r\n\r\n" not in _hdr_buf:
-                    if time.monotonic() > _hdr_deadline:
-                        break
-                    _chunk = await asyncio.wait_for(
-                        _ws_r.read(4096), timeout=3.0)
-                    if not _chunk:
-                        break
-                    _hdr_buf += _chunk
-                    if len(_hdr_buf) > 8192:
-                        break
-
-                _ws_txt = _hdr_buf.decode("latin-1", errors="replace")
-                _ws_status = ""
-                _ws_m = re.search(r'HTTP/\S+\s+(\d{3})', _ws_txt)
-                if _ws_m:
-                    _ws_status = _ws_m.group(1)
-
-                # Extract any WS data after the HTTP headers
-                _ws_extra = b""
-                if b"\r\n\r\n" in _hdr_buf:
-                    _ws_extra = _hdr_buf[_hdr_buf.index(b"\r\n\r\n") + 4:]
-
-                if _ws_status != "101":
-                    _ws_first_line = _ws_txt.split("\r\n", 1)[0]
-                    _vless_diag = f"WS {_ws_status or 'no-resp'}: {_ws_first_line[:40]}"
-                else:
-                    # Step 2: Build VLESS header + HTTP request payload
-                    import uuid as _uuid_mod
-                    _uuid_bytes = _uuid_mod.UUID(_uuid_str).bytes
-                    _dest = b"cp.cloudflare.com"
-                    _http_req = (
-                        b"GET /cdn-cgi/trace HTTP/1.1\r\n"
-                        b"Host: cp.cloudflare.com\r\n"
-                        b"Connection: close\r\n\r\n"
-                    )
-                    _vless_payload = (
-                        b'\x00'                      # version
-                        + _uuid_bytes                 # UUID (16 bytes)
-                        + b'\x00'                     # addon length
-                        + b'\x01'                     # command: TCP
-                        + (80).to_bytes(2, 'big')     # port 80 (HTTP)
-                        + b'\x02'                     # addr type: domain
-                        + bytes([len(_dest)])          # domain length
-                        + _dest                        # domain
-                        + _http_req                    # first data chunk
-                    )
-                    # Wrap in WS binary frame (client must mask)
-                    _mask = _secrets.token_bytes(4)
-                    _masked = bytes(
-                        b ^ _mask[i % 4] for i, b in enumerate(_vless_payload))
-                    _frame_len = len(_vless_payload)
-                    if _frame_len <= 125:
-                        _ws_frame = (bytes([0x82, 0x80 | _frame_len])
-                                     + _mask + _masked)
-                    else:
-                        _ws_frame = (bytes([0x82, 0xFE])
-                                     + _frame_len.to_bytes(2, 'big')
-                                     + _mask + _masked)
-                    _ws_w.write(_ws_frame)
-                    await _ws_w.drain()
-
-                    # Step 3: Read VLESS response + HTTP data (over WS)
-                    try:
-                        _vr = _ws_extra  # include any data from HTTP read
-                        _vr += await asyncio.wait_for(
-                            _ws_r.read(2048), timeout=8.0)
-                        if len(_vr) >= 4:
-                            # Parse WS frame
-                            _op = _vr[0] & 0x0F
-                            _plen = _vr[1] & 0x7F
-                            _pstart = 2
-                            if _plen == 126:
-                                _plen = int.from_bytes(_vr[2:4], 'big')
-                                _pstart = 4
-                            elif _plen == 127:
-                                _pstart = 10
-                            _payload = _vr[_pstart:_pstart + _plen]
-
-                            if _op == 8:
-                                # WS close frame
-                                _close_code = int.from_bytes(
-                                    _payload[:2], 'big') if len(_payload) >= 2 else 0
-                                _close_reason = _payload[2:].decode(
-                                    'utf-8', errors='replace') if len(_payload) > 2 else ""
-                                _vless_diag = (
-                                    f"VLESS rejected: WS close {_close_code}"
-                                    f"{' ' + _close_reason[:30] if _close_reason else ''}"
-                                    f" (UUID may be wrong/expired)")
-                            elif len(_payload) >= 2 and _payload[0] == 0x00:
-                                # VLESS v0 response header (2+ bytes)
-                                _addon_len = _payload[1]
-                                _data_after = _payload[2 + _addon_len:]
-                                # Check if HTTP response follows
-                                if b"HTTP" in _data_after[:20]:
-                                    _vless_diag = "VLESS tunnel OK -- proxy works!"
-                                else:
-                                    _vless_diag = (
-                                        f"VLESS tunnel OK (v0) "
-                                        f"data={_data_after[:16].hex()}")
-                            else:
-                                _vless_diag = (
-                                    f"VLESS unexpected: op={_op} len={_plen} "
-                                    f"hex={_payload[:12].hex() if _payload else 'empty'}")
-                        elif len(_vr) > 0:
-                            _vless_diag = (
-                                f"VLESS short: {len(_vr)}B "
-                                f"{_vr[:20].hex()}")
-                        else:
-                            _vless_diag = "VLESS: empty response"
-                    except asyncio.TimeoutError:
-                        _vless_diag = "VLESS: timeout (origin can't reach destination?)"
-
-                _ws_w.close()
-                try:
-                    await _ws_w.wait_closed()
-                except OSError:
-                    pass
-            except asyncio.TimeoutError:
-                _vless_diag = "TLS/WS timeout"
-            except OSError as _ws_e:
-                _vless_diag = f"connect: {str(_ws_e)[:40]}"
-
-            if _vless_diag:
-                xst.preflight_warning = (
-                    (xst.preflight_warning + " | " if xst.preflight_warning else "")
-                    + _vless_diag)
-
-    # -- Stage 1: IP Scan --
-    xst.pipeline_stage = 0
-    xst.pipeline_stages[0]["status"] = "active"
-    xst.phase = "ip_scan"
-
-    if _is_reality:
-        # REALITY: only probe the original server IP on its port/SNI
-        xst.phase_label = f"Probing {orig_addr}:{orig_port}..."
-        probe_ips = [orig_addr] if orig_addr else []
-        probe_sni = orig_sni
-        probe_ports = [orig_port]
-    else:
-        # Cloudflare-fronted: probe CF IPs on configured ports
-        probe_ips = list(pcfg.custom_ips) if pcfg.custom_ips else list(CF_TEST_IPS)
-        if orig_addr and orig_addr not in probe_ips:
-            probe_ips.insert(0, orig_addr)
-        probe_sni = "speed.cloudflare.com"
-        probe_ports = pcfg.probe_ports if pcfg.probe_ports else [orig_port]
-        n_ports = len(probe_ports)
-        port_label = f" x {n_ports} ports ({','.join(str(p) for p in probe_ports)})" if n_ports > 1 else f" on port {probe_ports[0]}"
-        if pcfg.custom_ips:
-            _cf_range_count = sum(1 for ip in probe_ips if _is_cf_address(ip))
-            _non_cf = len(probe_ips) - _cf_range_count
-            if _non_cf > len(probe_ips) * 0.5:
-                xst.preflight_warning = (
-                    (xst.preflight_warning + " | " if xst.preflight_warning else "")
-                    + f"{_non_cf}/{len(probe_ips)} custom IPs outside known CF ranges")
-            xst.phase_label = (
-                f"Scanning {len(probe_ips)} IPs "
-                f"({_cf_range_count} in CF ranges){port_label}...")
-        else:
-            xst.phase_label = f"Scanning {len(probe_ips)} IPs{port_label}..."
-
-    # Build (ip, port) probe pairs
-    probe_pairs: List[Tuple[str, int]] = []
-    for ip in probe_ips:
-        for port in probe_ports:
-            probe_pairs.append((ip, port))
-
-    # Scale concurrency: 50 for default CF_TEST_IPS, up to 200 for large custom sets
-    _sem_count = min(200, max(50, len(probe_pairs) // 20))
-    sem = asyncio.Semaphore(_sem_count)
-    xst.total = len(probe_pairs)
-    xst.done_count = 0
-
-    async def _probe_one(ip: str, port: int) -> Optional[Tuple[str, int, float]]:
-        async with sem:
-            if xst.interrupted:
-                return None
-            try:
-                lat, is_cf, err = await _tls_probe(ip, probe_sni, timeout=4.0,
-                                                    validate=True, port=port)
-                xst.done_count += 1
-                if lat > 0 and is_cf:
-                    if err.startswith("cf-origin-"):
-                        xst.cf_origin_errors += 1
-                    return (ip, port, lat)
-            except Exception:
-                xst.done_count += 1
-            return None
-
-    results = await asyncio.gather(*[_probe_one(ip, port) for ip, port in probe_pairs])
-    # Deduplicate IPs -- keep best latency per IP; track all working ports
-    _ip_best: dict = {}  # ip -> best latency
-    xst.live_ip_ports = {}
-    for r in results:
-        if r is not None:
-            ip, port, lat = r
-            if ip not in _ip_best or lat < _ip_best[ip]:
-                _ip_best[ip] = lat
-            if ip not in xst.live_ip_ports:
-                xst.live_ip_ports[ip] = []
-            if port not in xst.live_ip_ports[ip]:
-                xst.live_ip_ports[ip].append(port)
-    xst.live_ips = sorted([(ip, lat) for ip, lat in _ip_best.items()], key=lambda x: x[1])
-
-    xst.pipeline_stages[0]["status"] = "done"
-    _cf_count = len(xst.live_ips)
-    _origin_warn = f" ({xst.cf_origin_errors} with origin errors)" if xst.cf_origin_errors else ""
-    _port_info = f" on port {probe_ports[0]}" if len(probe_ports) == 1 else f" on ports {','.join(str(p) for p in probe_ports)}"
-    xst.phase_label = f"IP Scan: {_cf_count} CF confirmed{_port_info}{_origin_warn}"
-
-    if not xst.live_ips or xst.interrupted:
-        xst.pipeline_stages[0]["status"] = "interrupted"
-        xst.finished = True
-        if _is_cf:
-            if xst.preflight_warning:
-                xst.phase_label = "No Cloudflare IPs found -- server may not be behind CF CDN"
-            else:
-                xst.phase_label = "No Cloudflare IPs found -- check your network or IP list"
-        else:
-            xst.phase_label = f"Server {orig_addr}:{orig_port} unreachable -- check address/port"
+    ended = "failed"
+    try:
+        await _pipeline_stages(xst, pcfg)
+        n = xst.alive_count
+        if n:
+            xst.phase_label = f"Done: {n} of {len(xst.variations)} variations work"
+        elif xst.variations:
+            sni = xst.variations[0].sni  # other SNIs are long shots, their errors say little
+            err, _ = Counter(v.error for v in xst.variations if v.sni == sni).most_common(1)[0]
+            xst.phase_label = f"Nothing works: {_explain_error(err, sni)}"
+            if xst.preflight_warning in xst.phase_label:
+                xst.preflight_warning = ""  # do not say it twice
+    except asyncio.CancelledError:
+        ended = "interrupted"
+        xst.interrupted = True
+        xst.phase_label = f"Stopped. {xst.alive_count} of {len(xst.variations)} tested variations work"
+        raise
+    except Exception as e:
+        _dbg(f"pipeline: {traceback.format_exc()}")
+        xst.phase_label = _clean(f"Internal error: {type(e).__name__}: {e}")
+    finally:
+        for stage in xst.pipeline_stages:
+            stage["status"] = {"active": ended, "pending": "skipped"}.get(stage["status"], stage["status"])
         _xray_calc_scores(xst)
-        return
-
-    # -- Stage 2: Base Connectivity --
-    xst.pipeline_stage = 1
-    xst.pipeline_stages[1]["status"] = "active"
-    xst.phase = "base_test"
-
-    # For config-less mode: test each base URI on original IP first
-    if pcfg.configless and pcfg.base_uris:
-        xst.phase_label = f"Testing {len(pcfg.base_uris)} base configs..."
-        xst.total = len(pcfg.base_uris)
-        xst.done_count = 0
-
-        working_uri = None
-        working_parsed = None
-        for uri, parsed in pcfg.base_uris:
-            if xst.interrupted:
-                break
-            _sni = _infer_orig_sni(parsed) or "speed.cloudflare.com"
-            cfg_json = build_xray_config(parsed, _sni, None, XRAY_BASE_PORT,
-                                         address_override=orig_addr)
-            var = XrayVariation(
-                tag=f"{orig_addr}|{_sni}|none",
-                sni=_sni, fragment=None,
-                config_json=cfg_json,
-                source_uri=uri, result_uri=uri,
-            )
-            alive = await _test_single_variation(var, xst.xray_bin,
-                                                 XRAY_QUICK_SIZE, XRAY_QUICK_TIMEOUT, xst)
-            xst.done_count += 1
-            if alive:
-                working_uri = uri
-                working_parsed = parsed
-                xst.working_ips.append(orig_addr)
-                xst.variations.append(var)
-                xst.alive_count += 1
-                break
-            else:
-                xst.dead_count += 1
-
-        if not working_uri:
-            xst.pipeline_stages[1]["status"] = "done"
-            xst.finished = True
-            xst.phase_label = "No base config could connect -- server may not support ws/xhttp"
-            _xray_calc_scores(xst)
-            return
-
-        # Use the working config for remaining stages
-        pcfg.uri = working_uri
-        pcfg.parsed = working_parsed
-        orig_sni = _infer_orig_sni(working_parsed)
-
-    # Test live IPs with the base config
-    test_ips = [ip for ip, _ in xst.live_ips[:pcfg.max_stage2_ips]]
-    # Ensure original IP is always tested
-    if orig_addr and orig_addr not in test_ips:
-        test_ips.insert(0, orig_addr)
-
-    xst.total = len(test_ips)
-    xst.done_count = 0
-    xst.phase_label = f"Base test: 0/{len(test_ips)} IPs..."
-
-    # Build all base variations upfront
-    _base_vars: List[Tuple[str, XrayVariation]] = []
-    for ip in test_ips:
-        _test_port = (xst.live_ip_ports.get(ip, []) or [orig_port])[0]
-        _p = copy.copy(pcfg.parsed)
-        _p["address"] = ip
-        _p["port"] = _test_port
-        cfg_json = build_xray_config(_p, orig_sni, None,
-                                     XRAY_BASE_PORT + len(_base_vars),
-                                     address_override=ip)
-        r_uri = _build_uri(_p, orig_sni, f"{ip}|{orig_sni}|none")
-        var = XrayVariation(
-            tag=f"{ip}|{orig_sni}|none",
-            sni=orig_sni, fragment=None,
-            config_json=cfg_json,
-            source_uri=pcfg.uri, result_uri=r_uri,
-        )
-        _base_vars.append((ip, var))
-
-    # Run Stage 2 in parallel batches
-    _base_sem = asyncio.Semaphore(10)
-
-    async def _test_base(ip: str, var: XrayVariation) -> None:
-        async with _base_sem:
-            if xst.interrupted:
-                return
-            alive = await _test_single_variation(var, xst.xray_bin,
-                                                 XRAY_QUICK_SIZE, XRAY_QUICK_TIMEOUT, xst)
-            xst.done_count += 1
-            xst.variations.append(var)
-            if alive:
-                if ip not in xst.working_ips:
-                    xst.working_ips.append(ip)
-                xst.alive_count += 1
-            else:
-                xst.dead_count += 1
-            xst.phase_label = (
-                f"Base test: {xst.done_count}/{len(test_ips)} "
-                f"({len(xst.working_ips)} working)")
-
-    for _ci in range(0, len(_base_vars), 20):
-        if xst.interrupted:
-            break
-        batch = _base_vars[_ci:_ci + 20]
-        await asyncio.gather(*[_test_base(ip, var) for ip, var in batch])
-
-    # Fallback: if no IPs work, try alternative SNIs on original IP
-    # Skip for REALITY (SNI is crypto-bound) and no-TLS (SNI meaningless)
-    if not xst.working_ips and not xst.interrupted and not _is_reality and not _no_tls:
-        _fb_base = [_alt_sni] if _alt_sni else []
-        _fb_common = ["speed.cloudflare.com", "dash.cloudflare.com", "chatgpt.com"]
-        fallback_snis = _fb_base + [s for s in _fb_common if s not in _fb_base]
-        fallback_snis = [s for s in fallback_snis if s and s != orig_sni]
-        xst.phase_label = "Trying fallback SNIs..."
-        for fb_sni in fallback_snis:
-            if xst.interrupted:
-                break
-            cfg_json = build_xray_config(pcfg.parsed, fb_sni, None, XRAY_BASE_PORT,
-                                         address_override=orig_addr)
-            _fb_p = copy.copy(pcfg.parsed)
-            _fb_p["address"] = orig_addr
-            fb_result_uri = _build_uri(_fb_p, fb_sni, f"{orig_addr}|{fb_sni}|none")
-            var = XrayVariation(
-                tag=f"{orig_addr}|{fb_sni}|none",
-                sni=fb_sni, fragment=None,
-                config_json=cfg_json,
-                source_uri=pcfg.uri, result_uri=fb_result_uri,
-            )
-            alive = await _test_single_variation(var, xst.xray_bin,
-                                                 XRAY_QUICK_SIZE, XRAY_QUICK_TIMEOUT, xst)
-            if alive:
-                orig_sni = fb_sni  # Update SNI for Stage 3
-                xst.working_ips.append(orig_addr)
-                xst.variations.append(var)
-                xst.alive_count += 1
-                break
-
-    xst.pipeline_stages[1]["status"] = "interrupted" if xst.interrupted else "done"
-
-    # If base config failed but we have live CF IPs, don't give up --
-    # proceed to expansion with different SNIs/fragments/transports.
-    _base_failed = not xst.working_ips
-    _fallback_ips: List[str] = []
-    if _base_failed and not xst.interrupted and _is_cf and xst.live_ips:
-        _fallback_ips = [ip for ip, _ in xst.live_ips[:min(20, pcfg.max_stage2_ips)]]
-        xst.phase_label = (
-            f"Base config failed -- expanding with fragments "
-            f"on {len(_fallback_ips)} IPs...")
-    elif not xst.working_ips or xst.interrupted:
+        xst.best_speed = max([0.0, *(v.speed_mbps for v in xst.variations if v.alive)])
+        xst.end_time = time.monotonic()
         xst.finished = True
-        if not _is_cf:
-            xst.phase_label = (
-                f"Connection failed -- server {orig_addr}:{orig_port} "
-                f"not responding to xray")
-        elif xst.cf_origin_errors > 0:
-            xst.phase_label = (
-                "CF edge IPs found but origin is unreachable -- "
-                "check server config (UUID, path, protocol)")
+
+
+# A name with at least one dot whose last label starts with a letter, so that
+# "23ms", "45.2" or "FRA" in an address list are not taken for host names.
+_HOST_RE = re.compile(r"(?:\w(?:[\w-]*\w)?\.)+[^\W\d_][\w-]*\w\.?")
+_HOST_KEYS = ("domain", "host", "address", "ipv4", "ip", "ipv6")
+MAX_CIDR_ADDRESSES = 10_000  # taken from the CIDR ranges of one address list
+MAX_SUBNET_ADDRESSES = 1 << 22  # for --subnets (all of Cloudflare is 1.5 million)
+SUB_MAX_BYTES = 20_000_000
+SUB_MAX_SECONDS = 60
+
+
+def _parse_address(text: str) -> Tuple[str, int]:
+    """'1.2.3.4', 'a.com:8443', '[2606::1]:443' -> (host, port), port 0 = not given.
+
+    ValueError if it is neither an IP address nor a domain name."""
+    if "/" in text:
+        raise ValueError("not an address")
+    host, port = _split_hostport(text)
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        if len(host) > 253 or not _HOST_RE.fullmatch(host):
+            raise ValueError("not an address") from None
+    return host, port if "]:" in text or text.count(":") == 1 else 0
+
+
+def _join_hostport(host: str, port: int) -> str:
+    """Opposite of _parse_address."""
+    if not port:
+        return host
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _is_link(text: str) -> bool:
+    return text.strip()[:8].lower() in ("vless://", "vmess://")
+
+
+def _json_items(node):
+    """Yield the proxy links, address objects and list strings of any JSON document."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, list):
+        for item in node:
+            yield from _json_items(item)
+    elif isinstance(node, dict):
+        links = [v for v in node.values() if isinstance(v, str) and _is_link(v)]
+        yield from links
+        if not links and any(isinstance(node.get(k), str) for k in _HOST_KEYS):
+            yield node
         else:
-            xst.phase_label = (
-                "No working IP found -- config may be invalid or "
-                "server not properly behind Cloudflare")
-        _xray_calc_scores(xst)
-        return
+            for item in node.values():
+                if isinstance(item, (dict, list)):
+                    yield from _json_items(item)
 
-    # -- Stage 3: Expansion --
-    xst.pipeline_stage = 2
-    xst.pipeline_stages[2]["status"] = "active"
-    xst.phase = "expansion"
 
-    # When base config failed, use live CF IPs for expansion instead
-    _expansion_ips = xst.working_ips if xst.working_ips else (
-        _fallback_ips if _base_failed else [])
+def _json_entries(text: str) -> Optional[list]:
+    """_json_items of a JSON object or list, None if *text* is something else."""
+    if not text.lstrip().startswith(("{", "[")):
+        return None
+    try:
+        return list(_json_items(json.loads(text)))
+    except (ValueError, RecursionError):
+        return None
 
-    # Ensure the proven working SNI is first in the pool for Stage 3
-    if orig_sni:
-        if orig_sni in pcfg.sni_pool:
-            pcfg.sni_pool.remove(orig_sni)
-        pcfg.sni_pool.insert(0, orig_sni)
 
-    _dbg(f"[expansion] IPs={len(_expansion_ips)} sni_pool={len(pcfg.sni_pool)} "
-         f"frag={pcfg.frag_preset} transports={pcfg.transport_variants} "
-         f"max_exp={pcfg.max_expansion} max_snis={pcfg.max_snis_per_ip} "
-         f"sni_sample={pcfg.sni_pool[:5]}")
+def _json_address(item) -> Tuple[str, str, int]:
+    """(name, ip, port) of a string or address object; name and ip may be ''."""
+    values = [item] if isinstance(item, str) else []
+    if isinstance(item, dict):
+        for key in _HOST_KEYS:
+            value = item.get(key)
+            values += value if isinstance(value, list) else [value]
+    name = ip = ""
+    port = 0
+    for value in values:
+        try:
+            host, p = _parse_address(value.strip()) if isinstance(value, str) else ("", 0)
+        except ValueError:
+            continue
+        port = port or p
+        if host and _is_ip(host):
+            ip = ip or host
+        else:
+            name = name or host
+    if isinstance(item, dict) and str(item.get("port", "")).isdigit():
+        port = port or int(item["port"])
+    return name, ip, port if port <= 65535 else 0
 
-    expansion_vars = generate_pipeline_variations(
-        pcfg.parsed, pcfg.uri, _expansion_ips, pcfg.sni_pool,
-        pcfg.frag_preset, pcfg.transport_variants,
-        XRAY_BASE_PORT, pcfg.max_expansion, pcfg.max_snis_per_ip,
-        ip_ports=xst.live_ip_ports if xst.live_ip_ports else None,
-    )
 
-    _dbg(f"[expansion] generated={len(expansion_vars)} "
-         f"unique_snis={len(set(v.sni for v in expansion_vars))}")
+def _report_skipped(what: str, problems: List[str]):
+    if problems:
+        more = f" and {len(problems) - 3} more" if len(problems) > 3 else ""
+        print(_clean(f"  Skipped {len(problems)} {what}: {'; '.join(problems[:3])}{more}"))
 
-    # Remove duplicates (variations already tested in Stage 2)
-    tested_tags = {v.tag for v in xst.variations}
-    expansion_vars = [v for v in expansion_vars if v.tag not in tested_tags]
-    _dbg(f"[expansion] after dedup={len(expansion_vars)}")
 
-    _exp_frag_count = len(set(str(v.fragment) for v in expansion_vars))
-    xst.total = len(expansion_vars)
-    xst.done_count = 0
-    xst.phase_label = (f"Expansion: 0/{len(expansion_vars)} "
-                       f"({len(_expansion_ips)} IPs, {_exp_frag_count} frags)...")
+def _parse_configs(text: str) -> List[ConfigEntry]:
+    """Configs in a JSON document, a base64 subscription or a plain list of links."""
+    items = _json_entries(text)
+    is_json = items is not None
+    if items is None:
+        if "://" not in text:
+            try:
+                decoded = _b64_decode(text).decode("utf-8", errors="replace")
+                if "://" in decoded:
+                    text = decoded.lstrip("\ufeff")
+            except ValueError:
+                pass
+        items = text.split("\n")
+    out: List[ConfigEntry] = []
+    problems: List[str] = []
+    for i, item in enumerate(items, 1):
+        if isinstance(item, str):
+            item = item.strip()
+            if not item or item.startswith(("#", "//", ";")):
+                continue
+            entry = parse_config(item)
+            if entry:
+                out.append(entry)
+                continue
+        if is_json:
+            name, ip, port = _json_address(item)
+            if name or ip:
+                out.append(ConfigEntry(address=name or ip, name=f"d-{i}", ip=ip, port=port or 443))
+                continue
+        try:
+            _parse_uri(item if isinstance(item, str) else "")
+        except ValueError as e:
+            problems.append(f"{'entry' if is_json else 'line'} {i} ({e})")
+    _report_skipped("unusable entries", problems)
+    return out
 
-    # Run expansion tests in parallel batches for speed
-    _exp_sem = asyncio.Semaphore(20)
 
-    async def _test_exp(var: XrayVariation) -> None:
-        async with _exp_sem:
-            if xst.interrupted:
-                return
-            alive = await _test_single_variation(var, xst.xray_bin,
-                                                 XRAY_QUICK_SIZE, XRAY_QUICK_TIMEOUT, xst)
-            xst.done_count += 1
-            if alive:
-                xst.alive_count += 1
-            else:
-                xst.dead_count += 1
-            xst.phase_label = (
-                f"Expansion: {xst.done_count}/{len(expansion_vars)} "
-                f"({xst.alive_count} alive)")
-
-    # Process in chunks to allow interrupt checks and append results in order
-    _chunk = 60
-    for _ci in range(0, len(expansion_vars), _chunk):
-        if xst.interrupted:
-            break
-        batch = expansion_vars[_ci:_ci + _chunk]
-        await asyncio.gather(*[_test_exp(v) for v in batch])
-        xst.variations.extend(batch)
-
-    xst.pipeline_stages[2]["status"] = "interrupted" if xst.interrupted else "done"
-    xst.quick_passed = xst.alive_count
-
-    xst.finished = True
-    _xray_calc_scores(xst)
+def _read_input(path: str) -> Optional[str]:
+    try:
+        return _read_text(path)
+    except (OSError, ValueError) as e:  # ValueError: NUL character in the name
+        print(_clean(f"  Error: cannot read {path}: {getattr(e, 'strerror', None) or e}"))
+        return None
 
 
 def load_input(path: str) -> List[ConfigEntry]:
+    text = _read_input(path)
+    return _parse_configs(text) if text is not None else []
+
+
+def _url_label(url: str) -> str:
+    """Host name of a subscription URL. The rest often holds a secret token, so
+    only this part may be shown, logged or used in file names."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = f.read()
-    except (FileNotFoundError, PermissionError, OSError) as e:
-        print(f"  Error reading {path}: {e}")
-        return []
-    try:
-        data = json.loads(raw)
-        if isinstance(data, dict) and "data" in data:
-            data = data["data"]
-        out: List[ConfigEntry] = []
-        for i, e in enumerate(data):
-            d = e.get("domain", "")
-            if d:
-                out.append(
-                    ConfigEntry(address=d, name=f"d-{i+1}", ip=e.get("ipv4", ""))
-                )
-        if out:
-            return out
-    except (json.JSONDecodeError, TypeError, AttributeError):
-        pass
-    out = []
-    for ln in raw.splitlines():
-        c = parse_config(ln)
-        if c:
-            out.append(c)
-    return out
+        return _clean(urllib.parse.urlsplit(url).hostname or "subscription")
+    except ValueError:
+        return "subscription"
 
 
 def fetch_sub(url: str) -> List[ConfigEntry]:
-    """Fetch configs from a subscription URL (base64 or plain VLESS URIs)."""
+    """Fetch configs from a subscription URL (plain, base64 or JSON)."""
+    url = url.strip()
     if not url.lower().startswith(("http://", "https://")):
-        print(f"  Error: --sub only accepts http:// or https:// URLs")
+        print("  Error: a subscription address must start with http:// or https://")
         return []
-    _dbg(f"Fetching subscription: {url}")
+    label = _url_label(url)
+    _dbg(f"Fetching subscription from {label}")
+    deadline = time.monotonic() + SUB_MAX_SECONDS
+    raw = b""
+    error = ""
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read().decode("utf-8", errors="replace").strip()
-    except Exception as e:
-        _dbg(f"Subscription fetch failed: {e}")
-        print(f"  Error fetching subscription: {e}")
+            while not error:
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                raw += chunk
+                if len(raw) > SUB_MAX_BYTES:
+                    error = f"larger than {SUB_MAX_BYTES // 1_000_000} MB"
+                elif time.monotonic() > deadline:
+                    error = f"not finished after {SUB_MAX_SECONDS} seconds"
+            size = resp.headers.get("Content-Length", "")
+            if not error and size.isdigit() and len(raw) < int(size):
+                print("  Warning: the connection broke, only a part of the subscription arrived")
+    except urllib.error.HTTPError as e:
+        error = f"HTTP {e.code} {http.client.responses.get(e.code, '')}"
+    except urllib.error.URLError as e:
+        error = str(e.reason)
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        # The text of some of these errors contains the URL
+        error = "timed out" if isinstance(e, socket.timeout) else type(e).__name__
+    if error:
+        _dbg(f"Subscription failed: {error}")
+        print(_clean(f"  Error: cannot load the subscription from {label}: {error}"))
         return []
+    configs = _parse_configs(raw.decode("utf-8-sig", errors="replace"))
+    _dbg(f"Subscription loaded: {len(configs)} configs")
+    return configs
+
+
+def template_error(template: str) -> str:
+    """Why a --template cannot be used, '' if it is fine."""
     try:
-        decoded = base64.b64decode(raw).decode("utf-8", errors="replace")
-        if "://" in decoded:
-            raw = decoded
-    except Exception:
-        pass
-    out = []
-    for ln in raw.splitlines():
-        c = parse_config(ln.strip())
-        if c:
-            out.append(c)
-    _dbg(f"Subscription loaded: {len(out)} configs")
-    return out
+        _parse_uri(template)
+        return ""
+    except ValueError as e:
+        return str(e)
 
 
 def generate_from_template(template: str, addresses: List[str]) -> List[ConfigEntry]:
-    """Generate configs by substituting addresses into a VLESS/VMess template."""
-    out = []
-    parsed = parse_config(template)
+    """One config per address: the template with its server address (or the
+    placeholder {ip}) replaced, and its port too if the address has one."""
+    template = template.strip()
+    parsed = parse_full(template)
     if not parsed:
-        return out
-    for i, addr in enumerate(addresses):
-        addr = addr.strip()
-        if not addr:
+        return []
+    # Clients take a missing SNI or Host from the server address. That domain is
+    # replaced here, so write it down.
+    domain = parsed["address"] if _HOST_RE.fullmatch(parsed["address"]) else ""
+    extra = {}
+    if domain and not parsed["sni"] and parsed["security"] in ("tls", "reality"):
+        extra["sni"] = domain
+    if not parsed["host"] and parsed["type"] in ("ws", "httpupgrade", "xhttp", "h2", "http"):
+        if domain or parsed["sni"]:
+            extra["host"] = domain or parsed["sni"]
+    vmess = parsed["protocol"] == "vmess"
+    if vmess:
+        obj = json.loads(_b64_decode(template[8:].partition("#")[0]).decode("utf-8", errors="replace"))
+        obj.update(extra)
+    else:
+        body, _, query = template[8:].partition("#")[0].partition("?")
+        user, _, server = body.partition("@")
+        query = "&".join([query] * bool(query) + [
+            f"{k}={urllib.parse.quote(v, safe='')}" for k, v in extra.items()])
+        rest = "".join(server.partition("/")[1:]) + (f"?{query}" if query else "")
+    out = []
+    seen = set()
+    for i, addr in enumerate(addresses, 1):
+        try:
+            host, port = _parse_address(addr.strip())
+        except ValueError:
             continue
-        # Handle ip:port format (e.g. from multi-port clean scan)
-        addr_ip = addr
-        addr_port = None
-        if ":" in addr and not addr.startswith("["):
-            parts = addr.rsplit(":", 1)
-            if parts[1].isdigit():
-                addr_ip, addr_port = parts[0], parts[1]
-        uri = re.sub(
-            r"(@)(\[[^\]]+\]|[^:]+)(:|$)",
-            lambda m: m.group(1) + addr_ip + m.group(3),
-            template,
-            count=1,
-        )
-        if addr_port:
-            # Replace existing port, or insert port if template had none
-            if re.search(r"@[^:/?#]+:\d+", uri):
-                uri = re.sub(r"(@[^:/?#]+:)\d+", lambda m: m.group(1) + addr_port, uri, count=1)
-            else:
-                uri = re.sub(r"(@[^/?#]+)([?/#])", lambda m: m.group(1) + ":" + addr_port + m.group(2), uri, count=1)
-        uri = re.sub(r"#.*$", f"#cfg-{i+1}-{addr_ip[:20]}", uri)
-        c = parse_config(uri)
-        if c:
-            out.append(c)
+        port = port or parsed["port"]
+        if (host, port) in seen:
+            continue
+        seen.add((host, port))
+        name = f"cfg-{i}-{host}"
+        if vmess:
+            obj.update(add=host, port=str(port), ps=name)
+            uri = "vmess://" + base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()
+        else:
+            uri = f"vless://{user}@{_join_hostport(host, port)}{rest.replace('{ip}', host)}#{name}"
+        out.append(ConfigEntry(address=host, name=name, original_uri=uri,
+                               port=_probe_port({"port": port, "security": parsed["security"]})))
     return out
 
 
+def _cidr_addresses(net, limit: int) -> List[str]:
+    """Host addresses of a network; a random selection if there are more than *limit*."""
+    first, last = int(net.network_address), int(net.broadcast_address)
+    if net.version == 4 and net.prefixlen < 31:
+        first, last = first + 1, last - 1
+    if last - first < limit:
+        picks = range(first, last + 1)
+    else:
+        picks = sorted({random.randint(first, last) for _ in range(limit)})
+    make = type(net.network_address)
+    return [str(make(n)) for n in picks]
+
+
 def load_addresses(path: str) -> List[str]:
-    """Load address list from JSON array or plain text (one per line)."""
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = f.read()
-    except (FileNotFoundError, PermissionError, OSError) as e:
-        print(f"  Error reading {path}: {e}")
+    """Load the addresses for a template: IPs, domains, either with :port, and CIDR
+    ranges, several per line, or JSON. '#' starts a comment."""
+    text = _read_input(path)
+    if text is None:
         return []
-    try:
-        data = json.loads(raw)
-        if isinstance(data, list):
-            return [str(d) for d in data if d]
-        if isinstance(data, dict):
-            for key in ("addresses", "domains", "ips", "data"):
-                if key in data and isinstance(data[key], list):
-                    return [str(d) for d in data[key] if d]
-    except (json.JSONDecodeError, TypeError):
-        pass
-    return [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    entries = _json_entries(text)
+    rows = text.split("\n") if entries is None else entries
+    out: Dict[str, None] = {}  # keeps the order, drops duplicates
+    room = MAX_CIDR_ADDRESSES
+    problems: List[str] = []
+    for i, row in enumerate(rows, 1):
+        if isinstance(row, dict):
+            name, ip, port = _json_address(row)
+            row = _join_hostport(ip or name, port) if ip or name else "?"
+        elif _is_link(row):
+            entry = parse_full(row)
+            row = _join_hostport(entry["address"], entry["port"]) if entry else "?"
+        row = row.split("#", 1)[0].strip()
+        if not row or row.startswith(("//", ";")):
+            continue
+        ips: List[str] = []
+        names: List[str] = []
+        for token in re.split(r"[\s,;|]+", row):
+            try:
+                net = ipaddress.ip_network(token, strict=False) if "/" in token else None
+            except ValueError:
+                net = None
+            if net is not None and net.num_addresses == 1:
+                token = str(net.network_address)
+            elif net is not None:
+                found = _cidr_addresses(net, room)
+                room -= len(found)
+                if len(found) < net.num_addresses - 2:
+                    print(f"  {net} is large: using {len(found):,} random addresses of it "
+                          f"(at most {MAX_CIDR_ADDRESSES:,} per list; --find-clean scans whole ranges)")
+                ips += found
+                continue
+            try:
+                host, port = _parse_address(token)
+            except ValueError:
+                continue
+            (ips if _is_ip(host) else names).append(_join_hostport(host, port))
+        # A name next to an IP is a label or a CSV column, not another address
+        out.update(dict.fromkeys(ips or names))
+        if not ips and not names:
+            problems.append(f"{'line' if entries is None else 'entry'} {i}")
+    _report_skipped("entries without an address", problems)
+    return list(out)
+
+
+def load_subnets(spec: str) -> Tuple[List[str], List[str]]:
+    """Read --subnets: a file or a comma-separated list of IPv4 CIDR ranges.
+
+    Returns (usable ranges, reasons why others were ignored)."""
+    text = spec
+    if os.path.isfile(spec):
+        try:
+            text = _read_text(spec)
+        except OSError as e:
+            return [], [f"cannot read {spec}: {e.strerror}"]
+    nets: List[str] = []
+    problems: List[str] = []
+    total = 0
+    for line in text.split("\n"):
+        for item in re.split(r"[\s,;]+", line.split("#", 1)[0].strip()):
+            if not item:
+                continue
+            try:
+                net = ipaddress.ip_network(item, strict=False)
+            except ValueError:
+                problems.append(f"'{item}' is not a CIDR range"
+                                + (" or an existing file" if item == spec else ""))
+                continue
+            if net.version == 6:
+                problems.append(f"{net}: IPv6 ranges are too large to scan")
+            elif total + net.num_addresses > MAX_SUBNET_ADDRESSES:
+                problems.append(f"{net}: more than {MAX_SUBNET_ADDRESSES:,} addresses in total")
+            else:
+                total += net.num_addresses
+                nets.append(str(net))
+    return nets, problems
 
 
 def _split_to_24s(subnets: List[str]) -> list:
-    """Split CIDR subnets into /24 blocks, deduplicate."""
-    seen = set()
-    blocks = []
+    """Split IPv4 CIDR subnets into blocks of at most /24, without overlaps."""
+    nets = []
     for sub in subnets:
         try:
-            net = ipaddress.IPv4Network(sub.strip(), strict=False)
-            if net.prefixlen <= 24:
-                for block in net.subnets(new_prefix=24):
-                    key = int(block.network_address)
-                    if key not in seen:
-                        seen.add(key)
-                        blocks.append(block)
-            else:
-                key = int(net.network_address)
-                if key not in seen:
-                    seen.add(key)
-                    blocks.append(net)
-        except (ValueError, TypeError):
+            nets.append(ipaddress.IPv4Network(sub.strip(), strict=False))
+        except ValueError:
             continue
+    blocks = []
+    for net in ipaddress.collapse_addresses(nets):
+        if net.prefixlen <= 24:
+            blocks.extend(net.subnets(new_prefix=24))
+        else:
+            blocks.append(net)
     return blocks
 
 
@@ -3581,73 +3316,170 @@ def generate_cf_ips(subnets: List[str], sample_per_24: int = 0) -> List[str]:
     """Generate IPs from CIDR subnets. sample_per_24=0 means all hosts."""
     blocks = _split_to_24s(subnets)
     random.shuffle(blocks)
-    ips = []
+    ips: List[str] = []
     for net in blocks:
-        hosts = [str(ip) for ip in net.hosts()]
-        if sample_per_24 > 0 and sample_per_24 < len(hosts):
+        prefix, _, first = str(net.network_address).rpartition(".")
+        hosts = range(int(first), int(first) + net.num_addresses)
+        if net.prefixlen < 31:
+            hosts = hosts[1:-1]
+        if 0 < sample_per_24 < len(hosts):
             hosts = random.sample(hosts, sample_per_24)
-        ips.extend(hosts)
+        ips.extend([f"{prefix}.{h}" for h in hosts])
     return ips
+
+
+async def _connect(ip: str, port: int, limit: float, **tls):
+    """asyncio.open_connection with a time limit."""
+    try:
+        return await asyncio.wait_for(asyncio.open_connection(ip, port, **tls), limit)
+    except Exception as e:
+        # Its traceback and the connection keep each other alive, with a TLS buffer of
+        # 256 KB. A scan with many failed handshakes would fill the memory.
+        e.__traceback__ = None
+        raise
 
 
 async def _tls_probe(
     ip: str, sni: str, timeout: float, validate: bool = True, port: int = 443,
+    tls: bool = True,
 ) -> Tuple[float, bool, str]:
-    """TLS probe with optional Cloudflare header validation.
+    """TLS (or plain TCP) probe with optional Cloudflare header validation.
     Returns (latency_ms, is_cloudflare, error)."""
     w = None
-    cf_err = ""
+    err = ""
     try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        opts = {"ssl": _ssl_context(verify=False), "server_hostname": sni} if tls else {}
         t0 = time.monotonic()
-        r, w = await asyncio.wait_for(
-            asyncio.open_connection(ip, port, ssl=ctx, server_hostname=sni),
-            timeout=timeout,
-        )
-        tls_ms = (time.monotonic() - t0) * 1000
-
-        is_cf = True
-        htxt = ""
-        if validate:
-            is_cf = False
-            try:
-                safe_sni = sni.replace("\r", "").replace("\n", "")
-                req = f"GET / HTTP/1.1\r\nHost: {safe_sni}\r\nConnection: close\r\n\r\n"
-                w.write(req.encode())
-                await w.drain()
-                hdr = await asyncio.wait_for(r.read(2048), timeout=min(timeout, 3))
-                htxt = hdr.decode("latin-1", errors="replace").lower()
-                is_cf = "server: cloudflare" in htxt or "cf-ray:" in htxt
-            except OSError:
-                pass
-
-        if is_cf:
-            _status_line = htxt.split("\r\n", 1)[0] if "\r\n" in htxt else ""
-            _sm = re.search(r'http/\S+\s+(\d{3})', _status_line)
-            if _sm:
-                _scode = int(_sm.group(1))
-                if _scode >= 400:
-                    cf_err = f"cf-origin-{_scode}"
-
-        w.close()
+        r, w = await _connect(ip, port, timeout, **opts)
+        ms = max((time.monotonic() - t0) * 1000, 0.01)
+        if not validate:
+            return ms, True, ""
+        head = b""
         try:
-            await w.wait_closed()
-        except OSError:
+            w.write(f"GET / HTTP/1.1\r\nHost: {_clean(sni)}\r\nConnection: close\r\n\r\n".encode())
+            head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=min(timeout, 3))
+        except asyncio.IncompleteReadError as e:
+            head = e.partial
+        except (OSError, asyncio.TimeoutError, asyncio.LimitOverrunError):
             pass
-        w = None
-        return tls_ms, is_cf, cf_err
+        text = head.decode("latin-1").lower()
+        is_cf = "\nserver: cloudflare" in text or "\ncf-ray:" in text
+        m = re.match(r"http/\S+ ([45]\d\d)", text)
+        if is_cf and m:
+            err = f"cf-origin-{m.group(1)}"
+        return ms, is_cf, err
     except asyncio.TimeoutError:
         return -1, False, "timeout"
-    except OSError as e:
-        return -1, False, str(e)[:40]
+    except (OSError, ValueError) as e:  # ValueError: a name that cannot be an SNI
+        return -1, False, _clean(str(e))[:60] or type(e).__name__
     finally:
         if w:
+            w.transport.abort()  # do not wait for a peer that never closes
+
+
+def _cap_sockets(workers: int) -> int:
+    """How many connections may be open at once; raises the limit if possible.
+
+    Without this, "too many open files" makes good IPs look dead."""
+    reserve = 60  # log, result files, event loop, DNS
+    if sys.platform == "win32":
+        return min(workers, 512 - reserve)  # limit of select()
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        unlimited = resource.RLIM_INFINITY
+        want = workers + reserve
+        if soft != unlimited and soft < want:
+            raised = want if hard == unlimited else min(want, hard)
             try:
-                w.close()
-            except OSError:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (raised, hard))
+                soft = raised
+            except (ValueError, OSError):
                 pass
+        if soft != unlimited:
+            return max(1, min(workers, soft - reserve))
+    except (ImportError, OSError):
+        pass
+    return workers
+
+
+async def _pool(func, items, workers: int):
+    """Await func(item) for all items, *workers* at a time."""
+    todo = iter(items)
+
+    async def worker():
+        for item in todo:
+            await func(item)
+
+    tasks = [asyncio.ensure_future(worker()) for _ in range(max(1, workers))]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            t.cancel()
+
+
+async def _probe_pool(func, items, workers: int):
+    """Like _pool, but with fewer workers while the CPU cannot keep up.
+
+    Hundreds of TLS handshakes at once keep a CPU busy for seconds. That time would
+    count as latency of the IPs, and good IPs would time out."""
+    todo = iter(items)
+    tasks = set()
+    limit = min(50, max(1, workers))
+    empty = False
+
+    async def worker():
+        nonlocal empty
+        for item in todo:
+            await func(item)
+            if len(tasks) > limit:
+                return
+        empty = True
+
+    try:
+        while tasks or not empty:
+            while len(tasks) < limit and not empty:
+                task = asyncio.ensure_future(worker())
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+            start = time.monotonic()
+            await asyncio.sleep(0.05)
+            if time.monotonic() - start < 0.07:
+                limit = min(workers, limit + limit // 4 + 1)
+            else:
+                limit = max(min(10, workers), limit * 2 // 3)
+    finally:
+        for t in tasks:
+            t.cancel()
+
+
+async def _in_threads(func, items, workers: int, progress=None):
+    """Run the blocking func(item) for all items without blocking the event loop.
+
+    Daemon threads, not an executor: the program must be able to exit while a
+    DNS or HTTP request still hangs."""
+    todo = deque(items)
+
+    def work():
+        while True:
+            try:
+                item = todo.popleft()
+            except IndexError:
+                return
+            func(item)
+
+    threads = [threading.Thread(target=work, daemon=True)
+               for _ in range(min(workers, len(todo)))]
+    for t in threads:
+        t.start()
+    try:
+        while any(t.is_alive() for t in threads):
+            if progress:
+                progress()
+            await asyncio.sleep(0.05)
+    finally:
+        todo.clear()
 
 
 @dataclass
@@ -3672,103 +3504,75 @@ async def scan_clean_ips(
     ports: Optional[List[int]] = None,
 ) -> List[Tuple[str, float]]:
     """Scan IPs for TLS + optional CF validation. Returns [(addr, latency_ms)] sorted.
-    addr is 'ip' for port 443, or 'ip:port' for other ports."""
-    if ports is None:
-        ports = [443]
-    sem = asyncio.Semaphore(workers)
+    addr is 'ip' for port 443, or 'ip:port' for other ports.
+    When cancelled it returns what was found so far."""
+    ports = ports or [443]
+    cs = cs or CleanScanState()
     results: List[Tuple[str, float]] = []
-    lock = asyncio.Lock()
+    cs.all_results = results
+    cs.results = []
+    cs.total = len(ips) * len(ports)
+    cs.done = cs.found = 0
+    cs.start_time = time.monotonic()
 
-    total_probes = len(ips) * len(ports)
-    if cs:
-        cs.total = total_probes
-        cs.done = 0
-        cs.found = 0
-        cs.start_time = time.monotonic()
+    def probes():
+        # In portions: a list of all 3 million probes would need 300 MB
+        for i in range(0, len(ips), 10_000):
+            part = [(ip, port) for ip in ips[i:i + 10_000] for port in ports]
+            random.shuffle(part)
+            yield from part
 
-    async def probe(ip: str, port: int):
-        if cs and cs.interrupted:
+    async def probe(target: Tuple[str, int]):
+        if cs.interrupted:
             return
-        async with sem:
-            if cs and cs.interrupted:
-                return
-            lat, is_cf, _err = await _tls_probe(ip, sni, timeout, validate, port)
-            if lat > 0 and is_cf:
-                addr = ip if port == 443 else f"{ip}:{port}"
-                async with lock:
-                    results.append((addr, lat))
-                    if cs:
-                        cs.found += 1
-                        cs.all_results = results  # full reference for Ctrl+C recovery
-                        if cs.found % 10 == 0 or cs.found <= 20:
-                            cs.results = sorted(results, key=lambda x: x[1])[:20]
-            if cs:
-                cs.done += 1
-
-    # Build flat list of (ip, port) pairs
-    probes = [(ip, p) for ip in ips for p in ports]
-    random.shuffle(probes)  # spread ports across batches for better coverage
-
-    BATCH = 50_000
-    for i in range(0, len(probes), BATCH):
-        if cs and cs.interrupted:
-            break
-        batch = probes[i : i + BATCH]
-        tasks = [asyncio.ensure_future(probe(ip, port)) for ip, port in batch]
+        ip, port = target
         try:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        except asyncio.CancelledError:
-            break
-        finally:
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
+            lat, is_cf, _err = await _tls_probe(ip, sni, timeout, validate, port)
+        except Exception as e:
+            _dbg(f"CLEAN: probe {ip}:{port} failed: {type(e).__name__}: {e}")
+            lat, is_cf = -1, False
+        if lat > 0 and is_cf:
+            results.append((_endpoint(ip, port), lat))
+            cs.found += 1
+            if len(cs.results) < 20 or lat < cs.results[-1][1]:
+                cs.results = sorted(cs.results + results[-1:], key=lambda x: x[1])[:20]
+        cs.done += 1
 
-    results.sort(key=lambda x: x[1])
-    return results
+    try:
+        await _probe_pool(probe, probes(), min(_cap_sockets(workers), max(1, cs.total)))
+    except asyncio.CancelledError:
+        pass
+    return sorted(results, key=lambda x: x[1])
 
 
 def load_configs_from_args(args) -> Tuple[List[ConfigEntry], str]:
     """Load configs based on CLI args. Returns (configs, source_label)."""
-    if getattr(args, "sub", None):
-        configs = fetch_sub(args.sub)
-        return configs, args.sub
-    if getattr(args, "template", None):
-        if not getattr(args, "input", None):
-            return [], "ERROR: --template requires -i (address list file)"
+    if args.sub:
+        return fetch_sub(args.sub), _url_label(args.sub)
+    if args.template:
         addrs = load_addresses(args.input)
-        configs = generate_from_template(args.template, addrs)
-        return configs, f"{args.input} ({len(addrs)} addresses)"
-    if getattr(args, "input", None):
-        configs = load_input(args.input)
-        return configs, args.input
-    return [], ""
+        return generate_from_template(args.template, addrs), f"{args.input} ({len(addrs)} addresses)"
+    return load_input(args.input), args.input
 
 
 def parse_size(s: str) -> int:
-    s = s.strip().upper()
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*(MB|KB|GB|B)?$", s)
-    if not m:
-        try:
-            return max(1, int(s))
-        except ValueError:
-            return 1_000_000  # default 1MB
-    n = float(m.group(1))
-    u = m.group(2) or "B"
-    mul = {"B": 1, "KB": 1_000, "MB": 1_000_000, "GB": 1_000_000_000}
-    return max(1, int(n * mul.get(u, 1)))
+    """'1.5MB', '500 KB', '2G' or '1000' -> bytes. ValueError if invalid."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:([KMG])B?|B)?", s.strip().upper(), re.ASCII)
+    size = int(float(m.group(1)) * {None: 1, "K": 1e3, "M": 1e6, "G": 1e9}[m.group(2)]) if m else 0
+    if size < 1:
+        raise ValueError(f"'{s.strip()}' is not a size such as 500KB or 5MB")
+    return size
 
 
 def parse_rounds_str(s: str) -> List[RoundCfg]:
+    """'1MB:200,5MB:50' -> rounds. ValueError if any part is malformed."""
     out = []
-    for p in s.split(","):
-        p = p.strip()
-        if ":" in p:
-            sz, top = p.split(":", 1)
-            try:
-                out.append(RoundCfg(parse_size(sz), int(top)))
-            except ValueError:
-                pass  # skip malformed round
+    for part in s.split(","):
+        size, colon, keep = part.partition(":")
+        keep = keep.strip()
+        if not colon or not (keep.isascii() and keep.isdigit()) or int(keep) < 1:
+            raise ValueError(f"'{part.strip()}' is not SIZE:COUNT, e.g. 5MB:50")
+        out.append(RoundCfg(parse_size(size), int(keep)))
     return out
 
 
@@ -3778,161 +3582,153 @@ def find_config_files() -> List[Tuple[str, str, int]]:
     for pat in ("*.txt", "*.json", "*.conf", "*.lst"):
         for p in globmod.glob(pat):
             try:
-                with open(p, "r", encoding="utf-8", errors="replace") as f:
-                    head = f.read(2048)
-                count = 0
-                json_ok = False
-                if head.strip().startswith("{") or head.strip().startswith("["):
-                    try:
-                        with open(p, encoding="utf-8") as jf:
-                            d = json.loads(jf.read())
-                        if isinstance(d, dict) and "data" in d:
-                            d = d["data"]
-                        if isinstance(d, list):
-                            count = len(d)
-                            results.append((p, "json", count))
-                            json_ok = True
-                    except Exception:
-                        pass
-                if not json_ok and ("vless://" in head or "vmess://" in head):
-                    with open(p, encoding="utf-8") as f:
-                        count = sum(1 for ln in f if ln.strip().startswith(("vless://", "vmess://")))
-                    results.append((p, "configs", count))
-            except Exception:
-                pass
+                if not os.path.isfile(p) or os.path.getsize(p) > 100_000_000:
+                    continue
+                text = _read_text(p)
+            except OSError:
+                continue
+            kind = "configs"
+            count = len(re.findall(r"^\s*(?:vless|vmess)://", text, re.M | re.I))
+            # Other JSON objects (package.json, ...) are not address lists
+            if not count and re.match(r'\s*(?:\[|\{\s*"data"\s*:)', text):
+                kind = "json"
+                count = sum(1 for item in _json_entries(text) or []
+                            if isinstance(item, str) and _is_link(item) or any(_json_address(item)))
+            if count:
+                results.append((p, kind, count))
     results.sort(key=lambda x: x[2], reverse=True)
     return results
 
 
-async def _resolve(e: ConfigEntry, sem: asyncio.Semaphore, counter: List[int], use_doh: bool = False) -> ConfigEntry:
-    if e.ip:
-        counter[0] += 1
-        return e
-    async with sem:
-        try:
-            loop = asyncio.get_running_loop()
-            if use_doh:
-                ips = await loop.run_in_executor(None, resolve_doh, e.address)
-                if ips: e.ip = ips[0]
-            else:
-                info = await loop.getaddrinfo(e.address, 443, family=socket.AF_INET)
-                if info:
-                    e.ip = info[0][4][0]
-        except Exception:
-            e.ip = ""
-        counter[0] += 1
-    return e
-
-
-async def resolve_all(st: State, workers: int = 100):
-    sem = asyncio.Semaphore(workers)
-    counter = [0]  # mutable for closure
-    total = len(st.configs)
-
-    async def _progress():
-        spin = "|/-\\"
-        i = 0
-        while counter[0] < total:
-            s = spin[i % len(spin)]
-            pct = counter[0] * 100 // max(1, total)
-            _w(f"\r  {A.CYN}{s}{A.RST} Resolving DNS... {counter[0]}/{total}  ({pct}%)  ")
-            _fl()
-            i += 1
-            await asyncio.sleep(0.15)
-        _w(f"\r  {A.GRN}OK{A.RST} Resolved {total} domains -> {len(set(c.ip for c in st.configs if c.ip))} unique IPs\n")
-        _fl()
-
-    prog_task = asyncio.create_task(_progress())
+def _lookup(name: str, use_doh: bool) -> str:
+    """IP address of a host name (IPv4 if it has one), '' if it cannot be resolved."""
+    if use_doh:
+        found = resolve_doh(name)
+        if found:
+            return found[0]
     try:
-        st.configs = list(await asyncio.gather(*[_resolve(c, sem, counter, getattr(st, "use_doh", False)) for c in st.configs]))
-    finally:
-        prog_task.cancel()
-        try:
-            await prog_task
-        except asyncio.CancelledError:
-            pass
+        infos = socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
+    except (OSError, ValueError):  # ValueError: not a possible domain name
+        return ""
+    infos.sort(key=lambda info: info[0] != socket.AF_INET)
+    return infos[0][4][0] if infos else ""
+
+
+def _endpoint(ip: str, port: int) -> str:
+    """Key of a result: the IP, with the port only if that is not 443."""
+    return ip if port == 443 else _join_hostport(ip, port)
+
+
+async def resolve_all(st: State, workers: int = 50):
+    """Resolve all names, then group the configs by endpoint (IP and port)."""
+    tty = sys.stdout is not None and sys.stdout.isatty()  # None: closed by the caller
+    found: Dict[str, str] = {}
+    names = []
     for c in st.configs:
+        if not c.ip:
+            if _is_ip(c.address):
+                c.ip = c.address
+            elif c.address not in found:
+                found[c.address] = ""
+                names.append(c.address)
+    use_doh = st.use_doh and bool(names)
+    if use_doh:
+        probe: List[str] = []
+        await _in_threads(lambda name: probe.extend(resolve_doh(name)), ["one.one.one.one"], 1)
+        if not probe:
+            print("  DNS over HTTPS (1.1.1.1) cannot be reached: using the system DNS")
+            use_doh = False
+    done: List[str] = []
+
+    def resolve(name: str):
+        found[name] = _lookup(name, use_doh)
+        done.append(name)
+
+    def progress():
+        if tty:
+            _w(f"\r  Resolving DNS... {len(done)}/{len(names)}  ")
+            _fl()
+
+    await _in_threads(resolve, names, workers, progress)
+    if tty and names:
+        _w("\r" + A.EL)
+    for c in st.configs:
+        c.ip = c.ip or found[c.address]
         if c.ip:
-            st.ip_map[c.ip].append(c)
-    st.ips = list(st.ip_map.keys())
-    for ip in st.ips:
-        cs = st.ip_map[ip]
-        st.res[ip] = Result(
-            ip=ip,
-            domains=[c.address for c in cs],
-            uris=[c.original_uri for c in cs if c.original_uri],
+            st.ip_map[_endpoint(c.ip, c.port)].append(c)
+        else:
+            st.unresolved.append(c)
+    st.ips = list(st.ip_map)
+    for label, group in st.ip_map.items():
+        st.res[label] = Result(
+            ip=label,
+            addr=group[0].ip,
+            port=group[0].port,
+            domains=[c.address for c in group],
+            uris=[c.original_uri for c in group if c.original_uri],
         )
+    print(f"  {len(st.configs)} configs -> {len(st.ips)} different IPs")
+    missing = [n for n in names if not found[n]]
+    if missing:
+        more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""
+        print(_clean(f"  {len(missing)} name(s) without an IP address: {', '.join(missing[:5])}{more}"))
 
 
-async def _lat_one(ip: str, sni: str, timeout: float, measure_jitter: bool = False) -> Tuple[float, float, str, bool, float, float]:
-    """Measure TCP RTT, full TLS time, HTTP/2 ALPN negotiation, jitter, and packet loss."""
-    jitter = 0.0
-    loss = 0.0
+H2_HOST = "www.cloudflare.com"  # speed.cloudflare.com itself never offers HTTP/2
+
+
+async def _drop(w: asyncio.StreamWriter):
+    """Close a connection now; close() would wait for the server's TLS goodbye.
+    Waits until the socket is free, or the open-file limit could be exceeded."""
+    w.transport.abort()
+    try:
+        await w.wait_closed()
+    except OSError:
+        pass
+
+
+async def _lat_one(
+    ip: str, sni: str, timeout: float, measure_jitter: bool = False,
+    port: int = 443, probe_h2: bool = False,
+) -> Tuple[float, float, str, bool, float, float]:
+    """Returns (TCP ms, TCP+TLS ms, error, HTTP/2 offered, jitter ms, loss %)."""
+
+    async def connect(limit: float, **tls) -> Tuple[float, bool]:
+        t0 = time.monotonic()
+        _, w = await _connect(ip, port, limit, **tls)
+        ms = (time.monotonic() - t0) * 1000
+        ssl_obj = w.get_extra_info("ssl_object")
+        h2 = bool(ssl_obj) and ssl_obj.selected_alpn_protocol() == "h2"
+        await _drop(w)
+        return ms, h2
+
+    tcp = -1.0
+    stage = "tcp"
+    try:
+        tcp, _ = await connect(timeout)
+        stage = "tls"
+        tls, _ = await connect(timeout, ssl=_ssl_context(False), server_hostname=sni)
+    except asyncio.TimeoutError:
+        return tcp, -1, f"{stage}-timeout", False, 0.0, 0.0
+    except Exception as e:
+        return tcp, -1, f"{stage}:{str(e)[:50] or type(e).__name__}", False, 0.0, 0.0
+    h2 = False
+    if probe_h2:
+        try:
+            _, h2 = await connect(timeout, ssl=_ssl_context(False, ("h2", "http/1.1")),
+                                  server_hostname=H2_HOST)
+        except (asyncio.TimeoutError, OSError):
+            pass
+    jitter = loss = 0.0
     if measure_jitter:
         pings = []
-        fails = 0
         for _ in range(4):
             try:
-                t_j = time.monotonic()
-                _, _w_j = await asyncio.wait_for(asyncio.open_connection(ip, 443), timeout=max(timeout/2, 1.5))
-                pings.append((time.monotonic() - t_j) * 1000)
-                _w_j.close()
-                try: await _w_j.wait_closed()
-                except Exception: pass
-            except Exception:
-                fails += 1
-        loss = (fails / 4.0) * 100.0
-        if len(pings) >= 2:
-            avg_p = sum(pings) / len(pings)
-            variance = sum((p - avg_p) ** 2 for p in pings) / len(pings)
-            jitter = variance ** 0.5
-
-    try:
-        t0 = time.monotonic()
-        r, w = await asyncio.wait_for(
-            asyncio.open_connection(ip, 443), timeout=timeout
-        )
-        tcp = (time.monotonic() - t0) * 1000
-        w.close()
-        try:
-            await w.wait_closed()
-        except Exception:
-            pass
-    except asyncio.TimeoutError:
-        return -1, -1, "tcp-timeout", False, jitter, 100.0 if not measure_jitter else loss
-    except Exception as e:
-        return -1, -1, f"tcp:{str(e)[:50]}", False, jitter, 100.0 if not measure_jitter else loss
-    try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        try:
-            ctx.set_alpn_protocols(["h2", "http/1.1"])
-        except Exception:
-            pass
-        t0 = time.monotonic()
-        r, w = await asyncio.wait_for(
-            asyncio.open_connection(ip, 443, ssl=ctx, server_hostname=sni),
-            timeout=timeout,
-        )
-        tls_full = (time.monotonic() - t0) * 1000
-        h2_ok = False
-        try:
-            ssock = w.get_extra_info("ssl_object")
-            if ssock and ssock.selected_alpn_protocol() == "h2":
-                h2_ok = True
-        except Exception:
-            pass
-        w.close()
-        try:
-            await w.wait_closed()
-        except Exception:
-            pass
-        return tcp, tls_full, "", h2_ok, jitter, loss
-    except asyncio.TimeoutError:
-        return tcp, -1, "tls-timeout", False, jitter, loss
-    except Exception as e:
-        return tcp, -1, f"tls:{str(e)[:50]}", False, jitter, loss
+                pings.append((await connect(max(timeout / 2, 1.5)))[0])
+            except (asyncio.TimeoutError, OSError):
+                loss += 25.0
+        jitter = statistics.pstdev(pings) if pings else 0.0
+    return tcp, tls, "", h2, jitter, loss
 
 
 async def phase1(st: State, workers: int, timeout: float):
@@ -3940,214 +3736,131 @@ async def phase1(st: State, workers: int, timeout: float):
     st.phase_label = "Testing latency"
     st.total = len(st.ips)
     st.done_count = 0
-    sem = asyncio.Semaphore(workers)
 
     async def go(ip: str):
-        async with sem:
-            if st.interrupted:
-                return
-            res = st.res[ip]
-            # Use speed.cloudflare.com as SNI — filters out non-CF IPs early
-            # (non-CF IPs will fail TLS since they don't serve this cert)
-            tcp, tls, err, h2, jitter, loss = await _lat_one(ip, SPEED_HOST, timeout, getattr(st, "measure_jitter", False))
-            res.tcp_ms = tcp
-            res.tls_ms = tls
-            res.error = err
-            res.h2 = h2
-            res.jitter = jitter
-            res.loss = loss
-            res.alive = tls > 0
-            st.done_count += 1
-            if res.alive:
-                st.alive_n += 1
-            else:
-                st.dead_n += 1
+        if st.interrupted:
+            return
+        res = st.res[ip]
+        # speed.cloudflare.com as SNI: servers that are not Cloudflare's usually
+        # refuse it, so they are sorted out here
+        res.tcp_ms, res.tls_ms, res.error, res.h2, res.jitter, res.loss = await _lat_one(
+            res.addr, SPEED_HOST, timeout, st.measure_jitter, res.port, st.probe_h2)
+        res.alive = res.tls_ms > 0
+        st.done_count += 1
+        if res.alive:
+            st.alive_n += 1
+        else:
+            st.dead_n += 1
 
-    tasks = [asyncio.ensure_future(go(ip)) for ip in st.ips]
-    try:
-        await asyncio.gather(*tasks, return_exceptions=True)
-    except asyncio.CancelledError:
-        pass
-    finally:
-        for t in tasks:
-            if not t.done():
-                t.cancel()
+    await _probe_pool(go, st.ips, min(_cap_sockets(workers), len(st.ips)))
+
+
+def _is_steady(samples: List[Tuple[int, float]]) -> bool:
+    """Did the download speed change by less than 10% over the last samples?"""
+    recent = samples[-4:]
+    speeds = [(b[0] - a[0]) / (b[1] - a[1]) for a, b in zip(recent, recent[1:]) if b[1] > a[1]]
+    return len(speeds) >= 2 and statistics.stdev(speeds) < 0.10 * statistics.mean(speeds)
 
 
 async def _dl_one(
     ip: str, size: int, timeout: float,
-    host: str = "", path: str = "",
+    host: str = "", path: str = "", port: int = 443,
 ) -> Tuple[float, float, int, str, str]:
-    """Download test. Returns (ttfb_ms, mbps, bytes, colo, error).
-    Error "429" means rate-limited — caller should back off."""
-    if not host:
-        host = SPEED_HOST
-    if not path:
-        path = f"{SPEED_PATH}?bytes={size}"
+    """Download *size* bytes, for at most *timeout* seconds.
 
-    dl_timeout = max(timeout, 30 + (size / 1_000_000) * 2)
-    conn_timeout = min(timeout, 15)
+    Returns (ttfb_ms, mbps, bytes, colo, error). The error "429:<seconds>" means
+    rate-limited. A download that runs out of time still gives a speed."""
+    host = host or SPEED_HOST
+    path = path or f"{SPEED_PATH}?bytes={size}"
+    deadline = time.monotonic() + timeout
+
+    def fail(error: str) -> Tuple[float, float, int, str, str]:
+        _dbg(f"DL {_endpoint(ip, port)} {size}: {error} host={host}")
+        return -1, 0, 0, "", error
+
+    def left(most: float) -> float:
+        return max(0.01, min(most, deadline - time.monotonic()))
 
     w = None
-    total = 0
-    dl_start = 0.0
-    ttfb = 0.0
-    colo = ""
-
-    def _cleanup():
-        nonlocal w
-        if w is not None:
-            try:
-                w.close()
-            except Exception:
-                pass
-            w = None
-
     try:
-        ctx = ssl.create_default_context()
-        t_start = time.monotonic()
-        try:
-            t0 = t_start
-            r, w = await asyncio.wait_for(
-                asyncio.open_connection(ip, 443, ssl=ctx, server_hostname=host),
-                timeout=conn_timeout,
-            )
-        except ssl.SSLCertVerificationError:
-            _cleanup()
-            ctx2 = ssl.create_default_context()
-            ctx2.check_hostname = False
-            ctx2.verify_mode = ssl.CERT_NONE
-            t0 = time.monotonic()
-            r, w = await asyncio.wait_for(
-                asyncio.open_connection(
-                    ip, 443, ssl=ctx2, server_hostname=host
-                ),
-                timeout=conn_timeout,
-            )
-        conn_ms = (time.monotonic() - t0) * 1000
-
-        range_hdr = ""
-        if "bytes=" not in path:
-            range_hdr = f"Range: bytes=0-{size - 1}\r\n"
-        req = (
+        # Not verified: latency is measured the same way, and nothing here is secret
+        r, w = await _connect(ip, port, left(15), ssl=_ssl_context(False), server_hostname=host)
+        t_req = time.monotonic()
+        # No "Connection: close": when the server closes first, asyncio may drop data
+        # that arrived but was not read yet
+        byte_range = "" if "bytes=" in path else f"Range: bytes=0-{size - 1}\r\n"
+        w.write((
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {host}\r\n"
             f"User-Agent: Mozilla/5.0 (X11; Linux x86_64) Chrome/120\r\n"
             f"Accept: */*\r\n"
-            f"{range_hdr}"
-            f"Connection: close\r\n\r\n"
-        )
-        w.write(req.encode())
-        await w.drain()
+            f"{byte_range}\r\n"
+        ).encode())
+        try:
+            head = (await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), left(10))).decode("latin-1")
+        except asyncio.IncompleteReadError as e:
+            return fail("not-http" if e.partial else "empty")
+        except asyncio.LimitOverrunError:
+            return fail("hdr-too-big")
+        ttfb = (time.monotonic() - t_req) * 1000
 
-        hbuf = b""
-        while b"\r\n\r\n" not in hbuf:
-            ch = await asyncio.wait_for(r.read(4096), timeout=min(conn_timeout, 10))
-            if not ch:
-                _dbg(f"DL {ip} {size}: empty response (no headers)")
-                return -1, 0, 0, "", "empty"
-            hbuf += ch
-            if len(hbuf) > 65536:
-                _dbg(f"DL {ip} {size}: header too big")
-                return -1, 0, 0, "", "hdr-too-big"
+        status = re.match(r"HTTP/\S+ (\d{3})", head)
+        if not status:
+            return fail("not-http")
+        if status.group(1) == "429":
+            wait = re.search(r"^retry-after:\s*(\d+)\s*$", head, re.M | re.I)
+            return fail(f"429:{wait.group(1) if wait else ''}")
+        if status.group(1) not in ("200", "206"):
+            return fail(f"http:{status.group(1)}")
+        length = re.search(r"^content-length:\s*(\d+)\s*$", head, re.M | re.I)
+        if length and int(length.group(1)) < size * 0.9:
+            return fail(f"short:{length.group(1)}")  # block page
+        ray = re.search(r"^cf-ray:\s*\S+-([A-Z]{3})\s*$", head, re.M | re.I)
 
-        sep = hbuf.index(b"\r\n\r\n") + 4
-        htxt = hbuf[:sep].decode("latin-1", errors="replace")
-        body0 = hbuf[sep:]
-
-        status_line = htxt.split("\r\n")[0]
-        status_parts = status_line.split(None, 2)
-        status_code = status_parts[1] if len(status_parts) >= 2 else ""
-        if status_code == "429":
-            ra = ""
-            for line in htxt.split("\r\n"):
-                if line.lower().startswith("retry-after:"):
-                    ra = line.split(":", 1)[1].strip()
-                    break
-            _dbg(f"DL {ip} {size}: 429 rate-limited (retry-after={ra})")
-            return -1, 0, 0, "", f"429:{ra}"
-        if status_code not in ("200", "206"):
-            _dbg(f"DL {ip} {size}: HTTP error: {status_line[:80]}")
-            return -1, 0, 0, "", f"http:{status_line[:40]}"
-
-        for line in htxt.split("\r\n"):
-            if line.lower().startswith("cf-ray:"):
-                ray = line.split(":", 1)[1].strip()
-                if "-" in ray:
-                    colo = ray.rsplit("-", 1)[-1]
-                break
-
-        ttfb = (time.monotonic() - t0) * 1000 - conn_ms
-        dl_start = time.monotonic()
-        total = len(body0)
-
-        sample_interval = 1_000_000 if size >= 5_000_000 else size + 1
-        next_sample = sample_interval
-        samples: List[Tuple[int, float]] = []
-
-        min_for_stable = min(size // 2, 20_000_000) if size >= 5_000_000 else size
+        # Small bodies arrive together with the headers, so measure from the request
+        start = time.monotonic() if size >= 1_000_000 else t_req
+        total = 0
+        complete = timed_out = False
+        # From 5 MB on, stop early once the speed is steady: it saves data
         min_samples = 5 if size >= 10_000_000 else 3
-
-        while True:
+        min_bytes = min(size // 2, 20_000_000)
+        samples: List[Tuple[int, float]] = []
+        while not complete:
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
             try:
-                elapsed_total = time.monotonic() - t_start
-                left = max(1.0, dl_timeout - elapsed_total)
-                ch = await asyncio.wait_for(r.read(65536), timeout=min(left, 10))
-                if not ch:
-                    break
-                total += len(ch)
-                if total >= next_sample:
-                    elapsed = time.monotonic() - dl_start
-                    samples.append((total, elapsed))
-                    next_sample += sample_interval
-                    # only check stability after enough data downloaded
-                    if len(samples) >= min_samples and total >= min_for_stable:
-                        recent = samples[-4:]
-                        sp = []
-                        for j in range(1, len(recent)):
-                            db = recent[j][0] - recent[j - 1][0]
-                            dt = recent[j][1] - recent[j - 1][1]
-                            if dt > 0:
-                                sp.append(db / dt)
-                        if len(sp) >= 2:
-                            mn = statistics.mean(sp)
-                            if mn > 0:
-                                try:
-                                    sd = statistics.stdev(sp)
-                                    if sd / mn < 0.10:
-                                        break
-                                except statistics.StatisticsError:
-                                    pass
+                chunk = await asyncio.wait_for(r.read(65536), left(10))
             except asyncio.TimeoutError:
+                timed_out = True
                 break
-            except Exception:
+            except OSError:
                 break
-
-        dl_t = time.monotonic() - dl_start
-        mbps = (total / 1_000_000) / dl_t if dl_t > 0 else 0
-        _dbg(f"DL {ip} {size}: OK {mbps:.2f}MB/s total={total} dt={dl_t:.1f}s host={host}")
-        return ttfb, mbps, total, colo, ""
-
+            except AttributeError:
+                continue  # Python 3.8: the server has closed, but buffered data is left
+            if not chunk:
+                break
+            total += len(chunk)
+            if size >= 5_000_000 and total >= (len(samples) + 1) * 1_000_000:
+                samples.append((total, time.monotonic()))
+                complete = (len(samples) >= min_samples and total >= min_bytes
+                            and _is_steady(samples))
+            complete = complete or total >= size
+        secs = max(time.monotonic() - start, 1e-6)
+        if timed_out and total < min(size, 50_000):
+            return fail(f"stalled:{total}" if total else "timeout")
+        if not timed_out and not complete and total < size * 0.9:
+            return fail(f"short:{total}")
+        mbps = total / 1_000_000 / secs
+        _dbg(f"DL {_endpoint(ip, port)} {size}: OK {mbps:.2f}MB/s total={total} dt={secs:.1f}s host={host}")
+        return ttfb, mbps, total, ray.group(1).upper() if ray else "", ""
     except asyncio.TimeoutError:
-        if total > 0 and dl_start > 0:
-            dl_t = time.monotonic() - dl_start
-            mbps = (total / 1_000_000) / dl_t if dl_t > 0 else 0
-            _dbg(f"DL {ip} {size}: TIMEOUT partial={total}B mbps={mbps:.2f} dt={dl_t:.1f}s")
-            if mbps > 0:
-                return ttfb, mbps, total, colo, ""
-        _dbg(f"DL {ip} {size}: TIMEOUT no data total={total}")
-        return -1, 0, 0, "", "timeout"
+        return fail("timeout")
     except Exception as e:
-        if total > 0 and dl_start > 0:
-            dl_t = time.monotonic() - dl_start
-            mbps = (total / 1_000_000) / dl_t if dl_t > 0 else 0
-            _dbg(f"DL {ip} {size}: ERR partial={total}B mbps={mbps:.2f} err={e}")
-            if mbps > 0:
-                return ttfb, mbps, total, colo, ""
-        _dbg(f"DL {ip} {size}: ERR no data err={e}")
-        return -1, 0, 0, "", str(e)[:60]
+        return fail(str(e)[:60] or type(e).__name__)
     finally:
-        _cleanup()
+        if w is not None:
+            await _drop(w)
 
 
 async def phase2_round(
@@ -4156,9 +3869,7 @@ async def phase2_round(
     candidates: List[str],
     workers: int,
     timeout: float,
-    rlim: Optional[CFRateLimiter] = None,
-    cdn_host: str = "",
-    cdn_path: str = "",
+    rlim: CFRateLimiter,
 ):
     st.total = len(candidates)
     st.done_count = 0
@@ -4166,94 +3877,40 @@ async def phase2_round(
         workers = min(workers, 6)
     elif rcfg.size >= 10_000_000:
         workers = min(workers, 8)
-    sem = asyncio.Semaphore(workers)
-
-    max_retries = 2
 
     async def go(ip: str):
-        best_mbps_this = 0.0
-        best_ttfb = -1.0
-        best_colo = ""
-        last_err = ""
-        force_cdn = False  # set True when CF rejects (403/429)
-
-        for attempt in range(max_retries):
-            if st.interrupted:
-                break
-
-            # Pick endpoint: speed.cloudflare.com if budget available, else fallback CDN
-            use_host = cdn_host
-            use_path = cdn_path
-            if force_cdn and CDN_FALLBACK:
-                use_host, use_path = CDN_FALLBACK
-                _dbg(f"DL {ip}: forced fallback CDN {use_host}")
-            elif rlim and rlim.would_block() and CDN_FALLBACK:
-                use_host, use_path = CDN_FALLBACK
-                _dbg(f"DL {ip}: using fallback CDN {use_host}")
-            elif rlim:
-                await rlim.acquire(st)
-
-            # acquire sem for the actual download
-            await sem.acquire()
-            try:
-                if st.interrupted:
-                    break
-                ttfb, mbps, _total, colo, err = await _dl_one(
-                    ip, rcfg.size, timeout, host=use_host, path=use_path,
-                )
-            finally:
-                sem.release()  # free slot immediately after download
-
-            if mbps > 0:
-                best_mbps_this = mbps
-                best_ttfb = ttfb
-                best_colo = colo
-                break
-
-            # 429 from speed.cloudflare.com: report + force CDN on retry
-            if err.startswith("429") and use_host == SPEED_HOST:
-                ra_str = err.split(":", 1)[1] if ":" in err else ""
-                try:
-                    ra = int(ra_str)
-                except (ValueError, TypeError):
-                    ra = 60
-                if rlim:
-                    rlim.report_429(ra)
-                    _dbg(f"DL {ip}: 429 reported to limiter (retry-after={ra})")
-                force_cdn = True
-            # 403 from speed.cloudflare.com: CF rejected size, force CDN
-            elif err.startswith("http:") and use_host == SPEED_HOST:
-                _dbg(f"DL {ip}: {err} from CF, switching to CDN fallback")
-                force_cdn = True
-            # error from fallback CDN
-            elif err.startswith("429") or err.startswith("http:"):
-                _dbg(f"DL {ip}: {err} from {use_host}, will retry")
-            last_err = err
-
         res = st.res[ip]
-        res.speeds.append(best_mbps_this)
-        if best_mbps_this > 0:
-            if best_mbps_this > res.best_mbps:
-                res.best_mbps = best_mbps_this
-            if best_ttfb > 0 and (res.ttfb_ms < 0 or best_ttfb < res.ttfb_ms):
-                res.ttfb_ms = best_ttfb
-            if best_colo and not res.colo:
-                res.colo = best_colo
-            if best_mbps_this > st.best_speed:
-                st.best_speed = best_mbps_this
-        elif last_err:
-            res.error = last_err
+        refused = False  # speed.cloudflare.com said no to this IP
+        ttfb, mbps, colo, err = -1.0, 0.0, "", ""
+        for _attempt in range(2):
+            # Decided here, with a free worker, and not in advance: the limit may
+            # have been reached while this IP was waiting for its turn
+            if CDN_FALLBACK and (refused or rlim.would_block()):
+                host, path = CDN_FALLBACK
+            else:
+                host, path = SPEED_HOST, ""
+                await rlim.acquire(st)
+            if st.interrupted:
+                return
+            ttfb, mbps, _total, colo, err = await _dl_one(
+                res.addr, rcfg.size, timeout, host, path, res.port)
+            if mbps > 0 or err.startswith(("timeout", "stalled")):
+                break
+            if host == SPEED_HOST:
+                if err.startswith("429"):
+                    rlim.report_429(int(err[4:] or 60))
+                refused = err.startswith(("429", "http:", "short:"))
+        res.speeds.append(mbps)
+        res.error = err
+        if mbps > 0:
+            res.best_mbps = max(res.best_mbps, mbps)
+            if res.ttfb_ms < 0 or ttfb < res.ttfb_ms:
+                res.ttfb_ms = ttfb
+            res.colo = res.colo or colo
+            st.best_speed = max(st.best_speed, mbps)
         st.done_count += 1
 
-    tasks = [asyncio.ensure_future(go(ip)) for ip in candidates]
-    try:
-        await asyncio.gather(*tasks, return_exceptions=True)
-    except asyncio.CancelledError:
-        pass
-    finally:
-        for t in tasks:
-            if not t.done():
-                t.cancel()
+    await _pool(go, candidates, min(_cap_sockets(workers), max(1, len(candidates))))
 
 
 def calc_scores(st: State):
@@ -4266,16 +3923,18 @@ def calc_scores(st: State):
         spd = min(100, r.best_mbps * 20) if r.best_mbps > 0 else 0
         ttfb = max(0, 100 - r.ttfb_ms / 5) if r.ttfb_ms > 0 else 0
         if r.best_mbps > 0:
-            r.score = round(lat * 0.35 + spd * 0.50 + ttfb * 0.15, 1)
+            score = lat * 0.35 + spd * 0.50 + ttfb * 0.15
         elif has_speed:
             # Speed rounds ran but this IP wasn't tested - rank below tested ones
-            r.score = round(lat * 0.35, 1)
+            score = lat * 0.35
         else:
             # No speed rounds at all (latency-only mode)
-            r.score = round(lat, 1)
-        if getattr(r, "h2", False): r.score += 5.0
-        if getattr(r, "loss", 0.0) > 0: r.score -= r.loss * 0.5
-        if getattr(r, "jitter", 0.0) > 10.0: r.score -= min(15.0, (r.jitter - 10.0) * 0.2)
+            score = lat
+        if st.probe_h2 and r.h2:
+            score += 5
+        if st.measure_jitter:
+            score -= r.loss * 0.5 + min(15.0, max(0.0, r.jitter - 10) * 0.2)
+        r.score = round(min(100.0, max(0.0, score)), 1)
 
 
 def sorted_alive(st: State, key: str = "score") -> List[Result]:
@@ -4298,20 +3957,16 @@ def sorted_all(st: State, key: str = "score") -> List[Result]:
 
 
 def draw_menu_header(cols: int) -> List[str]:
-    W = cols - 2
-    lines = []
-    lines.append(f"{A.CYN}╔{'═' * W}╗{A.RST}")
-    t = f" {A.BOLD}{A.WHT}CF Config Scanner{A.RST} {A.DIM}v{VERSION}{A.RST}"
-    lines.append(f"{A.CYN}║{A.RST}" + t + " " * (W - _vl(t)) + f"{A.CYN}║{A.RST}")
-    lines.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-    return lines
+    return [
+        f"{A.CYN}╔{'═' * (cols - 2)}╗{A.RST}",
+        draw_box_line(f" {A.BOLD}{A.WHT}CF Config Scanner{A.RST} {A.DIM}v{VERSION}{A.RST}", cols),
+        draw_box_sep(cols),
+    ]
 
 
 def draw_box_line(content: str, cols: int) -> str:
-    W = cols - 2
-    vl = _vl(content)
-    pad = " " * max(0, W - vl)
-    return f"{A.CYN}║{A.RST}{content}{pad}{A.CYN}║{A.RST}"
+    # The border goes to a fixed column: some terminals draw emoji narrower than others
+    return f"{A.CYN}║{A.RST}{_fit(content, cols - 2)}\033[{cols}G{A.CYN}║{A.RST}"
 
 
 def draw_box_sep(cols: int) -> str:
@@ -4322,99 +3977,171 @@ def draw_box_bottom(cols: int) -> str:
     return f"{A.CYN}╚{'═' * (cols - 2)}╝{A.RST}"
 
 
+def _draw_screen(content: List[Optional[str]]):
+    """Draw a boxed screen. None is a separator, "" a blank row.
+
+    In a small terminal the blank rows go first, then the rows above the footer."""
+    cols, rows = term_size()
+    room = rows - 2
+    content = list(content)
+    for i in range(len(content) - 1, -1, -1):
+        if len(content) <= room:
+            break
+        if content[i] == "":
+            del content[i]
+    if len(content) > room:
+        content[room - 2:] = content[-2:]
+    _draw_frame(
+        [f"{A.CYN}╔{'═' * (cols - 2)}╗{A.RST}"]
+        + [draw_box_sep(cols) if c is None else draw_box_line(c, cols) for c in content]
+        + [draw_box_bottom(cols)])
+
+
+def _wait_key(until: float = 0) -> str:
+    """Next key. '' when the window was resized or the time *until* has come."""
+    size = term_size()
+    with _quiet_input():
+        while True:
+            key = _read_key_nb(0.1)
+            if key is not None:
+                return key
+            if term_size() != size or 0 < until <= time.monotonic():
+                return ""
+
+
+def _scroll(key: str, offset: int, total: int, vis: int) -> int:
+    """New first row of a list after a scroll key."""
+    step = {
+        "j": 1, "down": 1, "k": -1, "up": -1, "n": vis, "pagedown": vis,
+        "p": -vis, "pageup": -vis, "home": -total, "end": total,
+    }.get(key, 0)
+    return max(0, min(offset + step, total - vis))
+
+
+def _form(title: str, *text: str):
+    """Clear the screen and show the head of an input form."""
+    _w(f"{A.CLR}{A.SHOW}\n {A.BOLD}{A.CYN}{title}{A.RST}\n")
+    for line in text:
+        _w(f" {A.DIM}{line}{A.RST}\n")
+    _fl()
+
+
+def _notice(msg: str, color: str = A.RED):
+    """Show a message until a key is pressed."""
+    text = "\n ".join(_clean(line) for line in msg.split("\n"))
+    _w(f"\n {color}{text}{A.RST}\n")
+    _pause("Press any key to go back...")
+
+
+async def _run_live(coro, draw, on_stop):
+    """Await a scan while redrawing its screen. Ctrl+C stops the scan only.
+
+    Returns the result, or None if the scan was stopped."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(coro)
+    ending = False
+
+    def _sig(sig, frame):
+        nonlocal ending
+        ending = ending or sig != signal.SIGINT
+        on_stop()
+        loop.call_soon_threadsafe(task.cancel)
+
+    old = signal.signal(signal.SIGINT, _sig)
+    old_term = _signals_on(_sig, ("SIGTERM", "SIGHUP"))
+    try:
+        with _quiet_input():
+            while not task.done():
+                if draw:
+                    try:
+                        draw()
+                    except Exception as e:  # a display fault must not end a long scan
+                        _dbg(f"draw failed: {e!r}")
+                await asyncio.wait([task], timeout=0.3)
+        if ending:
+            # Not in _sig: an exit in the middle of the event loop can leave tasks that never end
+            sys.exit(143)
+        return None if task.cancelled() else task.result()
+    finally:
+        task.cancel()
+        signal.signal(signal.SIGINT, old)
+        for sig, handler in old_term.items():
+            signal.signal(sig, handler)
+        _flush_stdin()  # keys typed during the scan are not commands
+
+
 def _help_show_page(title: str, content: List[str]):
-    """Render a scrollable help sub-page. j/k/arrows scroll, b goes back."""
-    scroll = 0
+    """Show a scrollable text page until the user goes back."""
+    offset = 0
     while True:
-        _w(A.CLR + A.HOME + A.HIDE)
-        cols, rows = term_size()
-        W = cols - 2
-        visible = max(3, rows - 8)
-        page = content[scroll:scroll + visible]
-        max_scroll = max(0, len(content) - visible)
-
-        out: List[str] = []
-        _cpos = f"\033[{W + 2}G"
-        out.append(f"{A.CYN}{'=' * (W + 2)}{A.RST}")
-        t = f" {A.BOLD}{A.WHT}cfray{A.RST} {A.DIM}v{VERSION}{A.RST}"
-        out.append(f"{A.CYN}|{A.RST}{t}{' ' * max(0, W - _vl(t))}{_cpos}{A.CYN}|{A.RST}")
-        out.append(f"{A.CYN}{'-' * (W + 2)}{A.RST}")
-        ttl = f" {A.BOLD}{A.WHT}{title}{A.RST}"
-        out.append(f"{A.CYN}|{A.RST}{ttl}{' ' * max(0, W - _vl(ttl))}{_cpos}{A.CYN}|{A.RST}")
-        out.append(f"{A.CYN}{'-' * (W + 2)}{A.RST}")
-        for line in page:
-            vl = _vl(line)
-            out.append(f"{A.CYN}|{A.RST}{line}{' ' * max(0, W - vl)}{_cpos}{A.CYN}|{A.RST}")
-        for _ in range(visible - len(page)):
-            out.append(f"{A.CYN}|{A.RST}{' ' * W}{_cpos}{A.CYN}|{A.RST}")
-        out.append(f"{A.CYN}{'-' * (W + 2)}{A.RST}")
-        if max_scroll > 0:
-            pct = scroll * 100 // max_scroll if max_scroll else 100
-            nav = f" {A.DIM}[j/k] Scroll  [{pct}%]  [b] Back{A.RST}"
-        else:
-            nav = f" {A.DIM}[b] Back to help menu{A.RST}"
-        out.append(f"{A.CYN}|{A.RST}{nav}{' ' * max(0, W - _vl(nav))}{_cpos}{A.CYN}|{A.RST}")
-        out.append(f"{A.CYN}{'=' * (W + 2)}{A.RST}")
-
-        _w("\n".join(out) + "\n")
-        _fl()
-        key = _read_key_blocking()
+        _, rows = term_size()
+        vis = max(1, rows - 6)
+        offset = _scroll("", offset, len(content), vis)
+        page = content[offset:offset + vis]
+        nav = f" {A.CYN}[B]{A.RST} Back"
+        if len(content) > vis:
+            nav += (f"  {A.CYN}[J/K ↓/↑]{A.RST} Scroll  {A.CYN}[N/P]{A.RST} Page  "
+                    f"{A.DIM}{offset + 1}-{offset + len(page)} of {len(content)}{A.RST}")
+        _draw_screen([f" {A.BOLD}{A.WHT}{title}{A.RST}", None, *page,
+                      *[""] * (vis - len(page)), None, nav])
+        key = _wait_key()
         if key in ("q", "esc", "b", "ctrl-c", "h"):
-            _w(A.SHOW)
             return
-        if key in ("j", "down") and scroll < max_scroll:
-            scroll += 1
-        elif key in ("k", "up") and scroll > 0:
-            scroll -= 1
-        elif key in ("n", "pagedown"):
-            scroll = min(max_scroll, scroll + visible)
-        elif key in ("p", "pageup"):
-            scroll = max(0, scroll - visible)
+        offset = _scroll(key, offset, len(content), vis)
 
 
 def _help_getting_started() -> List[str]:
+    linux = sys.platform == "linux"
     return [
         "",
         f" {A.BOLD}{A.CYN}What is cfray?{A.RST}",
-        f"   A Cloudflare config scanner, speed tester, and Xray server",
-        f"   deployer. Finds the fastest CF edge IPs and the best proxy",
-        f"   configurations for your connection.",
+        "   A tool for VLESS/VMess configs behind Cloudflare. It",
+        "   finds the Cloudflare IPs that work best on your line,",
+        "   tests configs, and can install an Xray server.",
         "",
-        f" {A.BOLD}{A.CYN}How to launch{A.RST}",
-        f"   {A.WHT}Interactive TUI:{A.RST}  python3 scanner.py",
-        f"   {A.WHT}Headless mode:{A.RST}    python3 scanner.py -i file.txt --no-tui",
-        f"   {A.WHT}Show CLI help:{A.RST}    python3 scanner.py --help",
+        f" {A.BOLD}{A.CYN}How to start{A.RST}",
+        f"   {A.WHT}Menu:{A.RST}         python3 scanner.py",
+        f"   {A.WHT}No menu:{A.RST}      python3 scanner.py -i file.txt --no-tui",
+        f"   {A.WHT}All options:{A.RST}  python3 scanner.py --help",
         "",
-        f" {A.BOLD}{A.CYN}Basic workflow{A.RST}",
-        f"   {A.WHT}1.{A.RST} Choose an input source from the main menu",
-        f"   {A.WHT}2.{A.RST} cfray resolves domains to Cloudflare edge IPs",
-        f"   {A.WHT}3.{A.RST} Tests TCP+TLS latency on all IPs (fast filter)",
-        f"   {A.WHT}4.{A.RST} Speed tests the top IPs through progressive rounds",
-        f"   {A.WHT}5.{A.RST} Results dashboard shows ranked results live",
-        f"   {A.WHT}6.{A.RST} Export best configs — ready to use in your client",
+        f" {A.BOLD}{A.CYN}What a scan does{A.RST}",
+        f"   {A.WHT}1.{A.RST} Resolves the addresses in your configs to IPs",
+        f"   {A.WHT}2.{A.RST} Measures TCP + TLS connection time of every IP",
+        f"   {A.WHT}3.{A.RST} Speed-tests the best IPs in rounds, with bigger",
+        "      downloads for fewer IPs each time",
+        f"   {A.WHT}4.{A.RST} Ranks the IPs and saves your configs in that order",
+        "   A scan tests the Cloudflare IP, not your server behind",
+        "   it. The Xray Pipeline Test checks the whole config.",
         "",
-        f" {A.BOLD}{A.CYN}Scoring formula{A.RST}",
-        f"   Score = {A.WHT}latency (35%){A.RST} + {A.WHT}speed (50%){A.RST} + {A.WHT}TTFB (15%){A.RST}",
-        f"   Higher score = better overall performance (0-100 scale)",
+        f" {A.BOLD}{A.CYN}Score{A.RST}",
+        "   connection 35% + speed 50% + first byte 15%, at most",
+        "   100. Without a speed test only the connection counts.",
         "",
-        f" {A.BOLD}{A.CYN}What gets exported{A.RST}",
-        f"   {A.WHT}CSV file:{A.RST}         IP, latency, speed, score, colo, domains",
-        f"   {A.WHT}Top N configs:{A.RST}    Best VLESS/VMess URIs ready to import",
-        f"   {A.WHT}Full sorted:{A.RST}      ALL alive configs, best to worst",
-        f"   Files saved to {A.WHT}results/{A.RST} directory",
+        f" {A.BOLD}{A.CYN}Files in the results/ folder{A.RST}",
+        f"   {A.WHT}*_results.csv{A.RST}      every working IP with all numbers",
+        f"   {A.WHT}*_top50.txt{A.RST}        links of the best configs (--top N)",
+        f"   {A.WHT}*_full_sorted.txt{A.RST}  links of all configs, dead ones last",
+        f"   {A.WHT}*_singbox.json{A.RST}     sing-box profile",
+        f"   {A.WHT}*_clash.yaml{A.RST}       Clash Meta / Mihomo profile",
         "",
         f" {A.BOLD}{A.CYN}Main menu keys{A.RST}",
-        f"   {A.WHT}1-9{A.RST}  Select a local config file",
-        f"   {A.WHT} s {A.RST}  Load from subscription URL",
-        f"   {A.WHT} p {A.RST}  Enter a custom file path",
-        f"   {A.WHT} t {A.RST}  Template + address list mode",
+        f"   {A.WHT}1-9{A.RST}  Scan a config file from this folder",
+        f"   {A.WHT} s {A.RST}  Scan a subscription URL",
+        f"   {A.WHT} p {A.RST}  Scan a file from another folder",
+        f"   {A.WHT} t {A.RST}  One config with many addresses",
         f"   {A.WHT} f {A.RST}  Find clean Cloudflare IPs",
-        f"   {A.WHT} x {A.RST}  Xray pipeline test (fragment + transport)",
-        *([ f"   {A.WHT} d {A.RST}  Deploy Xray on a Linux VPS"] if sys.platform == "linux" else []),
-        f"   {A.WHT} o {A.RST}  Worker Proxy (fresh workers.dev SNI)",
-        *([ f"   {A.WHT} c {A.RST}  Connection Manager"] if sys.platform == "linux" else []),
-        f"   {A.WHT} h {A.RST}  This help menu",
+        f"   {A.WHT} x {A.RST}  Xray pipeline test",
+        *([f"   {A.WHT} d {A.RST}  Install Xray on this server"] if linux else []),
+        f"   {A.WHT} o {A.RST}  Worker proxy",
+        f"   {A.WHT} w {A.RST}  WARP WireGuard profile",
+        f"   {A.WHT} g {A.RST}  Local subscription server",
+        f"   {A.WHT} l {A.RST}  Clean a subscription",
+        f"   {A.WHT} i {A.RST}  Inspect a link",
+        *([f"   {A.WHT} c {A.RST}  Connection manager"] if linux else []),
+        f"   {A.WHT} h {A.RST}  This help",
         f"   {A.WHT} q {A.RST}  Quit",
+        "   Esc or b goes back; at a text question use Ctrl+C.",
+        "   Ctrl+C also stops a running scan and keeps its results.",
         "",
     ]
 
@@ -4422,55 +4149,41 @@ def _help_getting_started() -> List[str]:
 def _help_scan_modes() -> List[str]:
     return [
         "",
-        f" {A.BOLD}{A.CYN}Local Files (auto-detected){A.RST}",
-        f"   Place config files in the directory where you run cfray.",
-        f"   Supported formats: {A.WHT}.txt  .json  .conf  .lst{A.RST}",
-        f"   They appear automatically in the {A.WHT}LOCAL FILES{A.RST} section.",
+        f" {A.BOLD}{A.CYN}[1-9] Local files{A.RST}",
+        "   Files with configs in the folder where you start cfray",
+        f"   are listed: {A.WHT}.txt .json .conf .lst{A.RST}",
         "",
-        f"   {A.BOLD}Text files (.txt):{A.RST}",
-        f"   One VLESS or VMess URI per line:",
-        f"     {A.GRN}vless://uuid@domain:443?type=ws&host=sni.com#name{A.RST}",
-        f"     {A.GRN}vmess://base64-encoded-json{A.RST}",
+        f"   {A.BOLD}Text file{A.RST}, one link per line:",
+        f"     {A.GRN}vless://uuid@domain:443?type=ws&security=tls#name{A.RST}",
+        f"     {A.GRN}vmess://eyJ2IjoiMiIs...{A.RST}",
+        f"   {A.BOLD}JSON file{A.RST}, a list of domains (tests only the IPs):",
+        f'     {A.GRN}{{"data":[{{"domain":"x.ir","ipv4":"1.2.3.4"}}]}}{A.RST}',
         "",
-        f"   {A.BOLD}JSON files (.json):{A.RST}",
-        f'   Domain list: {A.GRN}{{"data":[{{"domain":"x.ir","ipv4":"1.2.3.4"}}]}}{A.RST}',
-        "",
-        f" {A.BOLD}{A.CYN}[P] Enter File Path{A.RST}",
-        f"   Load a config file from any location on disk.",
-        f"   Type the full path when prompted.",
+        f" {A.BOLD}{A.CYN}[P] File from another folder{A.RST}",
         f"   {A.GRN}Example:{A.RST} /home/user/configs/my_vless.txt",
         "",
         f" {A.BOLD}{A.CYN}[S] Subscription URL{A.RST}",
-        f"   Fetches VLESS/VMess configs from a remote URL.",
-        f"   Supports both plain text and base64-encoded content.",
-        f"   {A.GRN}Example:{A.RST} https://example.com/sub.txt",
+        "   Plain text and base64 subscriptions both work.",
+        f"   {A.GRN}python3 scanner.py --sub https://example.com/sub.txt{A.RST}",
         "",
-        f"   {A.BOLD}How to use:{A.RST}",
-        f"   1. Press {A.WHT}s{A.RST} in the main menu",
-        f"   2. Paste your subscription URL",
-        f"   3. cfray fetches and parses the configs automatically",
+        f" {A.BOLD}{A.CYN}[T] Template + address list{A.RST}",
+        "   You have one working config and want to try it with",
+        "   many IPs: paste the config, then give a file with one",
+        "   IP or domain per line. cfray puts each address into",
+        "   the config and tests them all.",
+        f"   {A.GRN}python3 scanner.py --template 'vless://...' -i ips.txt{A.RST}",
         "",
-        f" {A.BOLD}{A.CYN}[T] Template + Address List{A.RST}",
-        f"   Have one working config but want to test many IPs?",
-        f"   This mode takes your config and a file of IPs/domains,",
-        f"   replaces the address in the config for each one, and",
-        f"   tests them all to find the fastest.",
+        f" {A.BOLD}{A.CYN}Scan modes{A.RST}",
+        *[f"   {A.WHT}{p['label'] + ':':<10}{A.RST}{len(p['round_sizes'])} rounds, {p['data']}, {p['time']}"
+          for p in PRESETS.values()],
+        "   With more than 50 working IPs the slowest part is left",
+        "   out before the speed test. --skip-download measures",
+        "   only the connection time.",
         "",
-        f"   {A.BOLD}How to use:{A.RST}",
-        f"   1. Press {A.WHT}t{A.RST} in the main menu",
-        f"   2. Paste your VLESS/VMess URI (the template)",
-        f"   3. Enter path to a .txt file with one IP per line",
-        f"   4. cfray generates a config for each IP and scans all",
-        "",
-        f"   {A.BOLD}CLI equivalent:{A.RST}",
-        f"   {A.GRN}python3 scanner.py --template 'vless://...' -i addrs.txt{A.RST}",
-        "",
-        f" {A.BOLD}{A.CYN}Scan rounds{A.RST}",
-        f"   {A.WHT}Quick:{A.RST}     1 round (small download, fast)",
-        f"   {A.WHT}Normal:{A.RST}    3 rounds (progressive: small -> large)",
-        f"   {A.WHT}Thorough:{A.RST}  5 rounds (most accurate, slower)",
-        f"   In each round, bottom performers are eliminated.",
-        f"   Survivors move to the next round with a bigger download.",
+        f" {A.BOLD}{A.CYN}When Cloudflare limits the speed test{A.RST}",
+        "   After too many downloads Cloudflare answers with an",
+        "   error for some minutes. cfray then downloads from",
+        "   cloudflaremirrors.com, through the same IPs.",
         "",
     ]
 
@@ -4478,56 +4191,49 @@ def _help_scan_modes() -> List[str]:
 def _help_xray_test() -> List[str]:
     return [
         "",
-        f" {A.BOLD}{A.CYN}What is Xray Pipeline Test?{A.RST}",
-        f"   Tests your config through a {A.WHT}real Xray-core proxy tunnel{A.RST}.",
-        f"   Unlike basic scanning, this actually routes traffic through",
-        f"   your VPN/proxy — measuring real-world speed and latency.",
+        f" {A.BOLD}{A.CYN}What is it?{A.RST}",
+        "   It connects through your config with Xray-core and so",
+        "   tests the whole way: Cloudflare IP, your server and the",
+        "   Internet behind it. It looks for the IP and the",
+        "   settings that work best on your line.",
+        "   Your server must be behind Cloudflare, or use REALITY.",
         "",
-        f"   The pipeline generates variations of your config with",
-        f"   different fragment settings and transports, then tests",
-        f"   each one to find the best combination.",
+        f" {A.BOLD}{A.CYN}The three stages{A.RST}",
+        f"   {A.WHT}1. IP scan{A.RST}     finds Cloudflare IPs that answer",
+        f"   {A.WHT}2. Base test{A.RST}   tries your config on these IPs",
+        f"   {A.WHT}3. Expansion{A.RST}   tries fragments on the working IPs, and",
+        "                  with XHTTP also its other modes",
+        "   Of the IPs that answer, the 120 fastest are tested.",
+        "   A REALITY config connects straight to its own server,",
+        "   so only that address is tested.",
         "",
-        f" {A.BOLD}{A.CYN}3-Stage Pipeline{A.RST}",
-        f"   {A.WHT}Stage 1 — IP Scan:{A.RST}",
-        f"     TLS probes on Cloudflare IPs to find live edges",
-        f"   {A.WHT}Stage 2 — Base Connectivity:{A.RST}",
-        f"     Tests your original config on discovered live IPs",
-        f"   {A.WHT}Stage 3 — Expansion:{A.RST}",
-        f"     Generates fragment + transport variations on working IPs",
-        f"     and speed-tests each one to find the fastest combo",
-        "",
-        f" {A.BOLD}{A.CYN}[X] Xray Pipeline Test — step by step{A.RST}",
-        f"   1. Press {A.WHT}x{A.RST} in the main menu",
-        f"   2. Paste your working VLESS/VMess URI",
-        f"   3. Choose fragment preset:",
-        f"      {A.WHT}none{A.RST}:   no fragmentation",
-        f"      {A.WHT}light{A.RST}:  gentle DPI bypass (length 100-200)",
-        f"      {A.WHT}medium{A.RST}: moderate bypass (2 settings)",
-        f"      {A.WHT}heavy{A.RST}:  aggressive bypass (3 settings)",
-        f"      {A.WHT}all{A.RST}:    tests all fragment combos",
-        f"   4. Choose IP source (auto CF scan or custom IPs)",
-        f"   5. Pipeline runs all 3 stages automatically",
-        f"   6. Results ranked by real proxy speed",
+        f" {A.BOLD}{A.CYN}How to use{A.RST}",
+        f"   Press {A.WHT}x{A.RST} in the main menu, paste the link, answer the",
+        "   questions. Or start it directly:",
+        f"   {A.GRN}python3 scanner.py --xray 'vless://...'{A.RST}",
+        "   Add --no-tui for plain output without questions.",
         "",
         f" {A.BOLD}{A.CYN}What are fragments?{A.RST}",
-        f"   TLS Client Hello fragmentation splits the initial TLS",
-        f"   handshake into small pieces. This can bypass DPI (Deep",
-        f"   Packet Inspection) that filters traffic based on SNI.",
+        "   The first message of a TLS connection holds the server",
+        "   name. Some filters read it to block sites. Fragments",
+        "   send it in small pieces, which some filters miss.",
+        f"   {A.WHT}none{A.RST}    no fragments",
+        f"   {A.WHT}light{A.RST}   pieces of 100-200 bytes",
+        f"   {A.WHT}medium{A.RST}  2 settings, 50-200 bytes",
+        f"   {A.WHT}heavy{A.RST}   3 settings, 10-300 bytes",
+        f"   {A.WHT}all{A.RST}     without and with fragments (default)",
+        "   A link cannot hold fragment settings. Such a result is",
+        f"   also saved as a client config for {A.WHT}xray run -c FILE{A.RST},",
+        "   with a SOCKS proxy on 127.0.0.1:10808.",
         "",
-        f"   {A.WHT}packets:{A.RST}   tlshello (fragment the Client Hello)",
-        f"   {A.WHT}length:{A.RST}    size of each fragment (e.g. 100-200 bytes)",
-        f"   {A.WHT}interval:{A.RST}  delay between fragments (e.g. 10-20 ms)",
+        f" {A.BOLD}{A.CYN}Numbers{A.RST}",
+        "   VLESS over WebSocket without fragments is tested by",
+        "   cfray itself: this measures delay, not speed.",
         "",
-        f"   Heavier fragments = more likely to bypass DPI but slower.",
-        f"   Let cfray test all presets to find the best one for you.",
-        "",
-        f" {A.BOLD}{A.CYN}Xray binary{A.RST}",
-        f"   Xray-core is auto-installed to {A.WHT}~/.cfray/bin/xray{A.RST}",
-        f"   Does NOT touch your system xray installation.",
-        f"   Use {A.WHT}--xray-install{A.RST} to force reinstall.",
-        "",
-        f" {A.BOLD}{A.CYN}CLI equivalent{A.RST}",
-        f"   {A.GRN}python3 scanner.py --xray 'vless://...' --xray-frag all{A.RST}",
+        f" {A.BOLD}{A.CYN}Xray-core{A.RST}",
+        f"   Installed to {A.WHT}~/.cfray/bin/{A.RST} when it is needed. An Xray",
+        "   that you installed yourself is not changed.",
+        f"   {A.WHT}--xray-install{A.RST} installs it now, {A.WHT}--xray-bin{A.RST} uses yours.",
         "",
     ]
 
@@ -4535,46 +4241,34 @@ def _help_xray_test() -> List[str]:
 def _help_clean_finder() -> List[str]:
     return [
         "",
-        f" {A.BOLD}{A.CYN}What is the Clean IP Finder?{A.RST}",
-        f"   Scans Cloudflare's IP ranges to find edge servers that",
-        f"   are reachable from your network. These 'clean' IPs can be",
-        f"   used as the address in your proxy configs for better",
-        f"   performance and reliability.",
+        f" {A.BOLD}{A.CYN}What is it?{A.RST}",
+        "   Looks for Cloudflare IPs that you can reach from your",
+        "   network. Such a 'clean' IP can replace the address in",
+        "   a config that runs behind Cloudflare.",
         "",
         f" {A.BOLD}{A.CYN}How to use{A.RST}",
-        f"   1. Press {A.WHT}f{A.RST} in the main menu",
-        f"   2. Pick a scan mode:",
+        f"   Press {A.WHT}f{A.RST} in the main menu and pick a mode:",
+        *[line for m in CLEAN_MODES.values()
+          for line in (f"   {A.WHT}{m['label']}{A.RST}", f"     {m['desc']}")],
         "",
-        f"      {A.WHT}Quick{A.RST}    ~4,000 IPs     (fast, samples each /24)",
-        f"      {A.WHT}Normal{A.RST}   ~12,000 IPs    (recommended, good coverage)",
-        f"      {A.WHT}Full{A.RST}     ~1.5M IPs      (every IP in CF ranges)",
-        f"      {A.WHT}Mega{A.RST}     ~3M tests      (all IPs x ports 443+8443)",
+        "   cfray makes a TLS connection to each IP. All modes but",
+        "   Quick also check that Cloudflare answers there.",
         "",
-        f"   3. cfray tests TCP+TLS connectivity to each IP",
-        f"   4. Results show reachable IPs sorted by latency",
-        f"   5. Save clean IPs to a file, or continue to template scan",
+        f" {A.BOLD}{A.CYN}Results{A.RST}",
+        "   Sorted by connection time and saved to",
+        f"   {A.WHT}results/clean_ips.txt{A.RST}. Press {A.WHT}t{A.RST} to put them into a",
+        "   config and speed-test it on each IP.",
+        "   Ctrl+C stops the search and keeps what it found.",
         "",
-        f" {A.BOLD}{A.CYN}What happens with the results?{A.RST}",
-        f"   After the scan completes, you can:",
-        f"   - {A.WHT}Save{A.RST} the clean IPs to a text file",
-        f"   - {A.WHT}Use with template{A.RST}: pick a config URI and test each IP",
-        f"   - {A.WHT}Use with Xray test{A.RST}: full proxy speed test on clean IPs",
+        f" {A.BOLD}{A.CYN}Your own ranges{A.RST}",
+        "   A list, or a file with one range per line:",
+        f"   {A.GRN}python3 scanner.py --find-clean --subnets 104.16.0.0/16{A.RST}",
+        f"   {A.GRN}python3 scanner.py --find-clean --subnets ranges.txt{A.RST}",
         "",
-        f" {A.BOLD}{A.CYN}Custom subnets{A.RST}",
-        f"   By default cfray scans all official Cloudflare ranges.",
-        f"   You can limit to specific subnets:",
-        f"   {A.GRN}python3 scanner.py --find-clean --subnets 104.16.0.0/12{A.RST}",
-        f"   Or provide a file with one CIDR per line:",
-        f"   {A.GRN}python3 scanner.py --find-clean --subnets subnets.txt{A.RST}",
-        "",
-        f" {A.BOLD}{A.CYN}Validation{A.RST}",
-        f"   cfray verifies each IP actually serves Cloudflare by",
-        f"   checking for the {A.WHT}server: cloudflare{A.RST} response header.",
-        f"   This filters out non-CF IPs within CF ranges.",
-        "",
-        f" {A.BOLD}{A.CYN}CLI equivalent{A.RST}",
+        f" {A.BOLD}{A.CYN}Without the menu{A.RST}",
         f"   {A.GRN}python3 scanner.py --find-clean --no-tui{A.RST}",
-        f"   {A.GRN}python3 scanner.py --find-clean --clean-mode mega --no-tui{A.RST}",
+        "   Add --clean-mode MODE for another mode, --template",
+        "   'vless://...' to speed-test a config on the IPs found.",
         "",
     ]
 
@@ -4583,52 +4277,83 @@ def _help_deploy() -> List[str]:
     return [
         "",
         f" {A.BOLD}{A.CYN}[D] Deploy Xray Server{A.RST}",
-        f"   Install and configure Xray on a Linux VPS in minutes.",
-        f"   Generates a full server config + client URI automatically.",
+        "   Installs Xray on the machine where cfray runs, writes",
+        "   its config, starts it as a systemd service and shows",
+        "   the client links.",
         "",
-        f" {A.BOLD}{A.CYN}How to deploy{A.RST}",
-        f"   1. Press {A.WHT}d{A.RST} in the main menu",
-        f"   2. Choose protocol: {A.WHT}VLESS{A.RST} or {A.WHT}VMess{A.RST}",
-        f"   3. Choose transport: {A.WHT}TCP{A.RST}, {A.WHT}WebSocket{A.RST}, {A.WHT}gRPC{A.RST}, {A.WHT}H2{A.RST}, or {A.WHT}XHTTP{A.RST}",
-        f"   4. Choose security:",
-        f"      {A.WHT}REALITY{A.RST}  Best for censored networks (no domain needed)",
-        f"      {A.WHT}TLS{A.RST}      Standard TLS (needs domain + certificate)",
-        f"      {A.WHT}None{A.RST}     No encryption (not recommended)",
-        f"   5. cfray installs Xray, generates UUID + keys",
-        f"   6. Outputs a ready-to-use client URI — just copy it!",
+        f"   {A.BOLD}You need{A.RST} a Linux server with systemd, root rights and",
+        "   a free port that is open in the firewall.",
         "",
-        f" {A.BOLD}{A.CYN}Multiple configs{A.RST}",
-        f"   After creating the first config, the wizard asks if you",
-        f"   want to add another. This lets you deploy e.g.:",
-        f"   - {A.WHT}TCP + REALITY{A.RST} on port 443 (direct, fast)",
-        f"   - {A.WHT}WS + TLS{A.RST} on port 444 (CDN-compatible)",
-        f"   REALITY keys and TLS certs are reused across configs.",
+        f"   {A.BOLD}Security{A.RST}",
+        f"   {A.WHT}REALITY{A.RST}  no domain needed, clients connect directly",
+        f"   {A.WHT}TLS{A.RST}      needs a domain that points to the server. The",
+        "            certificate comes from certbot (port 80 must",
+        "            stay reachable), or you give your own",
+        f"   {A.WHT}None{A.RST}     no encryption, for tests only",
+        f"   {A.BOLD}Transport{A.RST}",
+        "   TCP, WebSocket, gRPC or XHTTP. REALITY works with TCP,",
+        "   gRPC and XHTTP. Behind Cloudflare use WebSocket, gRPC",
+        "   or XHTTP with TLS.",
         "",
-        f" {A.BOLD}{A.CYN}Requirements{A.RST}",
-        f"   - Linux VPS (Ubuntu/Debian/CentOS/Fedora)",
-        f"   - Run as {A.WHT}root{A.RST}",
-        f"   - Port 443 open (or your chosen port)",
+        "   You can add several configs, each on its own port.",
+        "",
+        f"   {A.BOLD}Without questions:{A.RST} give options or a link",
+        f"   {A.GRN}python3 scanner.py --deploy --deploy-security reality{A.RST}",
+        f"   {A.GRN}python3 scanner.py --deploy 'vless://...'{A.RST}",
+        f"   {A.GRN}python3 scanner.py --deploy --deploy-security tls \\{A.RST}",
+        f"   {A.GRN}  --deploy-transport ws --deploy-sni my.domain{A.RST}",
         "",
         f" {A.BOLD}{A.CYN}[C] Connection Manager{A.RST}",
-        f"   After deploying, use the Connection Manager to manage",
-        f"   your server's inbounds and users.",
-        "",
-        f"   {A.BOLD}Keys:{A.RST}",
-        f"   {A.WHT}A{A.RST}  Add a new inbound (new protocol/port)",
-        f"   {A.WHT}U{A.RST}  Add a user to an existing inbound",
-        f"   {A.WHT}S{A.RST}  Show all client URIs",
-        f"   {A.WHT}V{A.RST}  View inbound details (config JSON)",
+        "   Manages the Xray config on this machine.",
+        f"   {A.WHT}A{A.RST}  Add an inbound (protocol + port)",
+        f"   {A.WHT}V{A.RST}  View an inbound as JSON",
+        f"   {A.WHT}U{A.RST}  Add a user to an inbound",
         f"   {A.WHT}X{A.RST}  Delete an inbound",
-        f"   {A.WHT}R{A.RST}  Restart Xray service",
-        f"   {A.WHT}L{A.RST}  View Xray logs",
-        f"   {A.WHT}D{A.RST}  Uninstall Xray completely",
-        f"   {A.WHT}B{A.RST}  Back to main menu",
+        f"   {A.WHT}S{A.RST}  Show all client links",
+        f"   {A.WHT}R{A.RST}  Restart Xray",
+        f"   {A.WHT}L{A.RST}  Show the Xray log",
+        f"   {A.WHT}D{A.RST}  Uninstall",
+        f"   {A.WHT}B{A.RST}  Back",
+        "   Every change is checked. If Xray does not start with",
+        "   it, the old config comes back.",
         "",
-        f" {A.BOLD}{A.CYN}CLI equivalent{A.RST}",
-        f"   {A.GRN}python3 scanner.py --deploy{A.RST}",
-        f"   {A.GRN}python3 scanner.py --deploy --deploy-security reality{A.RST}",
-        f"   {A.GRN}python3 scanner.py --deploy --deploy-protocol vmess \\{A.RST}",
-        f"   {A.GRN}  --deploy-transport ws --deploy-security tls{A.RST}",
+        f" {A.BOLD}{A.CYN}Uninstall{A.RST}",
+        "   Removes only what cfray installed, after a question.",
+        f"   {A.GRN}python3 scanner.py --uninstall{A.RST}   (--yes: do not ask)",
+        "",
+    ]
+
+
+def _help_tools() -> List[str]:
+    return [
+        "",
+        f" {A.BOLD}{A.CYN}[W] WARP WireGuard profile{A.RST}",
+        "   Registers a free, anonymous Cloudflare WARP device and",
+        f"   saves a WireGuard profile to {A.WHT}results/warp.conf{A.RST}.",
+        "   The file holds a private key: do not share it.",
+        f"   {A.GRN}python3 scanner.py --warp{A.RST}",
+        "",
+        f" {A.BOLD}{A.CYN}[G] Local subscription server{A.RST}",
+        "   Serves the links of the last export over HTTP, so an",
+        "   app can load them as a subscription.",
+        f"   {A.WHT}http://localhost:8080/{A.RST}     plain links",
+        f"   {A.WHT}http://localhost:8080/b64{A.RST}  the same in base64",
+        "   Only this computer can connect, unless you allow your",
+        "   network. For a phone allow it and use the address that",
+        "   cfray shows. Ctrl+C stops the server.",
+        f"   {A.GRN}python3 scanner.py --serve-sub 8080 --serve-lan{A.RST}",
+        "",
+        f" {A.BOLD}{A.CYN}[L] Subscription cleaner{A.RST}",
+        "   Removes broken links and duplicates. Two links are",
+        "   duplicates if they differ only in the name.",
+        f"   Saved to {A.WHT}results/cleaned_sub.txt{A.RST}",
+        f"   {A.GRN}python3 scanner.py --clean-subs URL_OR_FILE{A.RST}",
+        "",
+        f" {A.BOLD}{A.CYN}[I] Config inspector{A.RST}",
+        "   Shows what is in a link and what is wrong with it: ID,",
+        "   port, transport, path, REALITY key. It does not connect",
+        "   to the server.",
+        f"   {A.GRN}python3 scanner.py --inspect 'vless://...'{A.RST}",
         "",
     ]
 
@@ -4636,107 +4361,116 @@ def _help_deploy() -> List[str]:
 def _help_worker_proxy() -> List[str]:
     return [
         "",
-        f" {A.BOLD}{A.CYN}What is Worker Proxy?{A.RST}",
-        f"   Creates a Cloudflare Worker that proxies your traffic,",
-        f"   giving your VLESS config a fresh {A.WHT}*.workers.dev{A.RST} SNI.",
+        f" {A.BOLD}{A.CYN}What is it?{A.RST}",
+        "   A small program on your own Cloudflare account that",
+        "   passes your traffic on to your server. Your config then",
+        f"   uses a {A.WHT}*.workers.dev{A.RST} name instead of your domain.",
+        "   Useful when your domain is blocked.",
         "",
-        f"   This is useful when your current SNI is blocked or slow.",
-        f"   The Worker acts as a middleman on Cloudflare's CDN,",
-        f"   routing traffic to your origin through a new hostname.",
+        f"   {A.WHT}You{A.RST} -> {A.CYN}Cloudflare Worker{A.RST} -> {A.WHT}your server{A.RST}",
+        "",
+        f" {A.BOLD}{A.CYN}You need{A.RST}",
+        "   - a VLESS or VMess config that uses WebSocket",
+        "   - a Cloudflare account (the free plan is limited to",
+        "     100,000 requests a day)",
         "",
         f" {A.BOLD}{A.CYN}How to use{A.RST}",
-        f"   1. Press {A.WHT}o{A.RST} in the main menu",
-        f"   2. Paste your VLESS URI (must use {A.WHT}WebSocket{A.RST} transport)",
-        f"   3. cfray generates a Worker script (JavaScript)",
-        f"   4. Deploy it on {A.WHT}dash.cloudflare.com{A.RST} -> Workers & Pages",
-        f"   5. Enter your Worker URL (e.g. {A.WHT}my-proxy.user.workers.dev{A.RST})",
-        f"   6. cfray builds a new URI with the Worker as address/SNI",
-        f"   7. Optionally run a pipeline test on the new config",
+        f"   1. Press {A.WHT}o{A.RST} in the main menu and paste the config",
+        "   2. cfray writes the Worker script",
+        f"   3. Create a Worker on {A.WHT}dash.cloudflare.com{A.RST} and paste the",
+        "      script there. cfray does not do this for you.",
+        "   4. Enter the address of the Worker in cfray",
+        "   5. cfray shows the new config and can test it",
         "",
-        f" {A.BOLD}{A.CYN}Requirements{A.RST}",
-        f"   - Your config must use {A.WHT}WebSocket (ws){A.RST} transport",
-        f"   - Free Cloudflare account (100K requests/day free tier)",
-        f"   - TCP, gRPC, H2 transports are NOT supported by Workers",
-        "",
-        f" {A.BOLD}{A.CYN}How it works{A.RST}",
-        f"   {A.WHT}Client{A.RST} -> {A.CYN}CF Worker{A.RST} -> {A.WHT}Origin server{A.RST}",
-        f"   The Worker receives your WebSocket connection and forwards",
-        f"   it to your origin, setting the correct Host header.",
-        f"   Your ISP only sees a connection to {A.WHT}*.workers.dev{A.RST}.",
+        "   workers.dev itself is blocked in some networks. Then a",
+        "   Worker on your own domain can help.",
         "",
     ]
 
 
 def _help_cli_reference() -> List[str]:
+    def opt(flag: str, text: str) -> str:
+        return f"   {A.WHT}{flag:<23}{A.RST} {text}"
+
+    def head(text: str) -> str:
+        return f" {A.BOLD}{A.CYN}{text}{A.RST}"
+
     return [
         "",
-        f" {A.BOLD}{A.CYN}Input options{A.RST}",
-        f"   {A.WHT}-i, --input FILE{A.RST}     Input file (VLESS URIs or domains.json)",
-        f"   {A.WHT}--sub URL{A.RST}             Subscription URL (fetches configs)",
-        f"   {A.WHT}--template URI{A.RST}        Base VLESS/VMess URI (use with -i)",
+        head("Input"),
+        opt("-i, --input FILE", "File with links or domains"),
+        opt("--sub URL", "Subscription URL"),
+        opt("--template URI", "One config for the list in -i"),
         "",
-        f" {A.BOLD}{A.CYN}Scan settings{A.RST}",
-        f"   {A.WHT}-m, --mode MODE{A.RST}      quick / normal / thorough",
-        f"   {A.WHT}--rounds SPEC{A.RST}         Custom, e.g. '1MB:200,5MB:50,20MB:20'",
-        f"   {A.WHT}-w, --workers N{A.RST}      Latency workers (default: 300)",
-        f"   {A.WHT}--speed-workers N{A.RST}     Download workers (default: 10)",
-        f"   {A.WHT}--timeout SEC{A.RST}         Latency timeout (default: 3)",
-        f"   {A.WHT}--speed-timeout SEC{A.RST}   Download timeout (default: 10)",
-        f"   {A.WHT}--skip-download{A.RST}       Latency only, no speed test",
+        head("Scan"),
+        opt("-m, --mode MODE", "quick, normal, thorough"),
+        opt("--rounds SPEC", "e.g. 1MB:200,5MB:50,20MB:20"),
+        opt("--skip-download", "Connection time only"),
+        opt("-w, --workers N", f"Parallel probes ({LATENCY_WORKERS})"),
+        opt("--speed-workers N", f"Parallel downloads ({SPEED_WORKERS})"),
+        opt("--timeout SEC", f"For a connection ({LATENCY_TIMEOUT:g})"),
+        opt("--speed-timeout SEC", f"For a download ({SPEED_TIMEOUT:g})"),
+        opt("--jitter", "Jitter and loss, lower score"),
+        opt("--alpn-h2", "HTTP/2 check, 5 points"),
+        opt("--geo", "Data centre and its country"),
+        opt("--doh", "Resolve names over HTTPS"),
         "",
-        f" {A.BOLD}{A.CYN}Output options{A.RST}",
-        f"   {A.WHT}--top N{A.RST}              Export top N configs (0 = all)",
-        f"   {A.WHT}--no-tui{A.RST}             Headless mode (plain text output)",
-        f"   {A.WHT}-o, --output FILE{A.RST}    CSV output path",
-        f"   {A.WHT}--output-configs FILE{A.RST} Save top URIs to file",
+        head("Output"),
+        opt("--no-tui", "Plain text, no menu"),
+        opt("--top N", "Best N configs (50, 0 = all)"),
+        opt("-o, --output FILE", "CSV file (with --no-tui)"),
+        opt("--output-configs FILE", "Best links (with --no-tui)"),
+        opt("--export-client APP", "Only singbox or only clash"),
+        opt("--export-tg", "Also a Telegram proxy file"),
+        opt("--notify URL", "Discord/Telegram message"),
+        opt("--watch SEC", "Repeat, with --no-tui"),
         "",
-        f" {A.BOLD}{A.CYN}Clean IP Finder{A.RST}",
-        f"   {A.WHT}--find-clean{A.RST}         Find clean Cloudflare IPs",
-        f"   {A.WHT}--clean-mode MODE{A.RST}    quick / normal / full / mega",
-        f"   {A.WHT}--subnets CIDRS{A.RST}      Custom subnets (file or comma-sep)",
+        head("Clean IP Finder"),
+        opt("--find-clean", "Find clean Cloudflare IPs"),
+        opt("--clean-mode MODE", "quick, normal, full, mega"),
+        opt("--subnets LIST", "Own ranges, or a file"),
         "",
-        f" {A.BOLD}{A.CYN}Xray Pipeline Test{A.RST}",
-        f"   {A.WHT}--xray URI{A.RST}           VLESS/VMess URI to test",
-        f"   {A.WHT}--xray-frag PRESET{A.RST}   none / light / medium / heavy / all",
-        f"   {A.WHT}--xray-bin PATH{A.RST}      Path to Xray binary",
-        f"   {A.WHT}--xray-install{A.RST}       Force install Xray binary",
-        f"   {A.WHT}--xray-keep N{A.RST}        Keep top N results (default: 10)",
+        head("Xray Pipeline Test"),
+        opt("--xray URI", "Config to test"),
+        opt("--xray-frag PRESET", "none light medium heavy all"),
+        opt("--xray-keep N", "Best N results (10, 0 = all)"),
+        opt("--xray-bin PATH", "Use this Xray program"),
+        opt("--xray-install", "Install Xray for cfray"),
+        opt("--udp", "With --xray: also test UDP"),
+        opt("--check-censorship", "And a commonly blocked site"),
+        *([
+            "",
+            head("Deploy"),
+            opt("--deploy [URI|FILE]", "Install an Xray server"),
+            opt("--deploy-port N", "Port (443)"),
+            opt("--deploy-protocol P", "vless, vmess"),
+            opt("--deploy-transport T", "tcp, ws, grpc, xhttp"),
+            opt("--deploy-security S", "reality, tls, none"),
+            opt("--deploy-sni DOMAIN", "Name for TLS or REALITY"),
+            opt("--deploy-cert PATH", "TLS certificate"),
+            opt("--deploy-key PATH", "TLS private key"),
+            opt("--deploy-ip IP", "Address for the links"),
+            opt("--uninstall", "Remove cfray's server"),
+            opt("--yes", "Do not ask (--uninstall)"),
+        ] if sys.platform == "linux" else []),
         "",
-        f" {A.BOLD}{A.CYN}Deploy{A.RST}",
-        f"   {A.WHT}--deploy{A.RST}             Deploy Xray on this server",
-        f"   {A.WHT}--deploy-port N{A.RST}      Port (default: 443)",
-        f"   {A.WHT}--deploy-protocol P{A.RST}  vless / vmess",
-        f"   {A.WHT}--deploy-transport T{A.RST} tcp / ws / grpc / h2",
-        f"   {A.WHT}--deploy-security S{A.RST}  reality / tls / none",
-        f"   {A.WHT}--deploy-sni DOMAIN{A.RST}  SNI domain for REALITY/TLS",
-        f"   {A.WHT}--deploy-cert PATH{A.RST}   TLS certificate file",
-        f"   {A.WHT}--deploy-key PATH{A.RST}    TLS private key file",
-        f"   {A.WHT}--deploy-ip IP{A.RST}       Server IP (auto-detected)",
-        f"   {A.WHT}--uninstall{A.RST}          Remove everything cfray installed",
+        head("Other tools"),
+        opt("--warp", "WARP WireGuard profile"),
+        opt("--serve-sub [PORT]", "Subscription server (8080)"),
+        opt("--serve-lan", "Open it to your network"),
+        opt("--clean-subs SRC", "Clean a URL or file"),
+        opt("--inspect URI", "Check a link"),
         "",
-        f" {A.BOLD}{A.CYN}Examples{A.RST}",
+        head("Exit codes"),
+        "   0 done, 1 error or nothing found, 2 wrong options,",
+        "   130 stopped with Ctrl+C, 143 stopped by the system",
         "",
-        f"   {A.DIM}# Scan a config file (headless){A.RST}",
+        head("Examples"),
         f"   {A.GRN}python3 scanner.py -i configs.txt --no-tui{A.RST}",
-        "",
-        f"   {A.DIM}# Subscription URL, export top 20{A.RST}",
-        f"   {A.GRN}python3 scanner.py --sub https://example.com/sub --top 20{A.RST}",
-        "",
-        f"   {A.DIM}# Template scan: one config, many IPs{A.RST}",
+        f"   {A.GRN}python3 scanner.py --sub https://example.com/s --top 20{A.RST}",
         f"   {A.GRN}python3 scanner.py --template 'vless://...' -i ips.txt{A.RST}",
-        "",
-        f"   {A.DIM}# Xray test with all fragment presets{A.RST}",
-        f"   {A.GRN}python3 scanner.py --xray 'vless://...' --xray-frag all{A.RST}",
-        "",
-        f"   {A.DIM}# Find clean IPs (mega mode, headless){A.RST}",
-        f"   {A.GRN}python3 scanner.py --find-clean --clean-mode mega --no-tui{A.RST}",
-        "",
-        f"   {A.DIM}# Deploy VLESS + REALITY on port 443{A.RST}",
-        f"   {A.GRN}python3 scanner.py --deploy --deploy-security reality{A.RST}",
-        "",
-        f"   {A.DIM}# Deploy VMess + WebSocket + TLS{A.RST}",
-        f"   {A.GRN}python3 scanner.py --deploy --deploy-protocol vmess \\{A.RST}",
-        f"   {A.GRN}  --deploy-transport ws --deploy-security tls{A.RST}",
+        f"   {A.GRN}python3 scanner.py --xray 'vless://...' --no-tui{A.RST}",
+        f"   {A.GRN}python3 scanner.py --find-clean --clean-mode quick{A.RST}",
         "",
     ]
 
@@ -4744,577 +4478,353 @@ def _help_cli_reference() -> List[str]:
 def tui_show_guide():
     """Multi-page help system. Shows topic hub, dispatches to sub-pages."""
     pages = [
-        ("Getting Started",            "First steps, basic workflow, scoring",     _help_getting_started),
-        ("Scan & Test Modes",          "File scan, subscription, template",        _help_scan_modes),
-        ("Xray Pipeline Test",         "Fragment + transport pipeline testing",    _help_xray_test),
-        ("Clean IP Finder",            "Find reachable Cloudflare edge IPs",      _help_clean_finder),
-        *([ ("Deploy & Server Management", "Install Xray on VPS, manage connections", _help_deploy)] if sys.platform == "linux" else []),
-        ("Worker Proxy",               "Fresh workers.dev SNI for any config",    _help_worker_proxy),
-        ("CLI Reference",              "All command-line flags and examples",      _help_cli_reference),
+        ("🚀", "Getting Started", "First steps, score, files", _help_getting_started),
+        ("📡", "Scan & Test Modes", "Files, URLs, templates", _help_scan_modes),
+        ("⚡", "Xray Pipeline Test", "Test through a real tunnel", _help_xray_test),
+        ("🔍", "Clean IP Finder", "Reachable Cloudflare IPs", _help_clean_finder),
+        ("🧰", "Other Tools", "WARP, server, cleaner, check", _help_tools),
+        ("☁", "Worker Proxy", "A new workers.dev address", _help_worker_proxy),
+        ("💻", "CLI Reference", "All command-line options", _help_cli_reference),
     ]
+    if sys.platform == "linux":
+        pages.insert(4, ("🛠", "Deploy & Manage", "Install an Xray server", _help_deploy))
     while True:
-        _w(A.CLR + A.HOME + A.HIDE)
-        cols, _ = term_size()
-        W = cols - 2
-
-        out: List[str] = []
-        _cpos = f"\033[{W + 2}G"
-        def bx(c: str):
-            pad = " " * max(0, W - _vl(c))
-            out.append(f"{A.CYN}|{A.RST}{c}{pad}{_cpos}{A.CYN}|{A.RST}")
-
-        out.append(f"{A.CYN}{'=' * (W + 2)}{A.RST}")
-        t = f" {A.BOLD}{A.WHT}cfray{A.RST} {A.DIM}v{VERSION}{A.RST}"
-        bx(t)
-        out.append(f"{A.CYN}{'-' * (W + 2)}{A.RST}")
-        bx(f" {A.BOLD}{A.WHT}Help & Guide{A.RST}")
-        out.append(f"{A.CYN}{'-' * (W + 2)}{A.RST}")
-        bx("")
-
-        icons = ["🚀", "📡", "⚡", "🔍", "🛠", "☁", "💻"]
-        for i, (title, desc, _) in enumerate(pages):
-            num = f"  {A.CYN}{A.BOLD}{i + 1}{A.RST}"
-            bx(f"{num}.  {icons[i]} {A.BOLD}{A.WHT}{title}{A.RST}")
-            bx(f"      {A.DIM}{desc}{A.RST}")
-            bx("")
-
-        bx(f" {A.DIM}{'─' * (W - 2)}{A.RST}")
-        bx(f" {A.DIM}[1-{len(pages)}] Open topic    [q] Back to menu{A.RST}")
-        bx("")
-        bx(f" {A.BOLD}{A.WHT}Made By Sam — SamNet Technologies{A.RST}")
-        bx(f" {A.DIM}https://github.com/SamNet-dev/cfray{A.RST}")
-        out.append(f"{A.CYN}{'=' * (W + 2)}{A.RST}")
-
-        _w("\n".join(out) + "\n")
-        _fl()
-        key = _read_key_blocking()
+        _, rows = term_size()
+        content: List[Optional[str]] = [f" {A.BOLD}{A.WHT}Help & Guide{A.RST}", None, ""]
+        for i, (icon, title, desc, _) in enumerate(pages, 1):
+            head = f"  {A.CYN}{A.BOLD}{i}{A.RST}.  {_fit(icon, 2)} {A.BOLD}{A.WHT}{title}{A.RST}"
+            if rows >= 2 * len(pages) + 8:
+                content += [head, f"         {A.DIM}{desc}{A.RST}", ""]
+            else:
+                content.append(f"{_fit(head, 30)} {A.DIM}{desc}{A.RST}")
+        content += [
+            None,
+            f" {A.CYN}[1-{len(pages)}]{A.RST} Open topic  {A.CYN}[B]{A.RST} Back",
+            f" {A.DIM}Made by Sam, SamNet Technologies{A.RST}",
+            f" {A.DIM}https://github.com/SamNet-dev/cfray{A.RST}",
+        ]
+        _draw_screen(content)
+        key = _wait_key()
         if key in ("q", "b", "esc", "ctrl-c"):
-            _w(A.SHOW)
             return
-        if key.isdigit() and 1 <= int(key) <= len(pages):
-            title, _, fn = pages[int(key) - 1]
+        if key in tuple("123456789"[:len(pages)]):
+            _, title, _, fn = pages[int(key) - 1]
             _help_show_page(title, fn())
-            continue
 
 
 def _clean_pick_mode() -> Optional[str]:
-    """Pick scan scope for clean IP finder. Returns mode or None/'__back__'."""
+    """Pick scan scope for clean IP finder. Returns mode, '__back__' or None (quit)."""
+    names = ["quick", "normal", "full", "mega"]
     while True:
-        _w(A.CLR + A.HOME + A.HIDE)
-        cols, _ = term_size()
-        lines = draw_menu_header(cols)
-        lines.append(draw_box_line(f" {A.BOLD}Find Clean Cloudflare IPs{A.RST}", cols))
-        lines.append(draw_box_line(f" {A.DIM}Scans Cloudflare IP ranges to find reachable edge IPs{A.RST}", cols))
-        lines.append(draw_box_line("", cols))
-        lines.append(draw_box_sep(cols))
-        lines.append(draw_box_line(f" {A.BOLD}Select scan scope:{A.RST}", cols))
-        lines.append(draw_box_line("", cols))
-
-        for name, key in [("quick", "1"), ("normal", "2"), ("full", "3"), ("mega", "4")]:
+        content: List[Optional[str]] = [
+            f" {A.BOLD}{A.WHT}Find Clean Cloudflare IPs{A.RST}",
+            f" {A.DIM}Finds Cloudflare IPs that you can reach from here{A.RST}", None, "",
+        ]
+        for key, name in enumerate(names, 1):
             cfg = CLEAN_MODES[name]
-            num = f"{A.CYN}{A.BOLD}{key}{A.RST}"
-            lbl = f"{A.BOLD}{cfg['label']}{A.RST}"
-            if name == "normal":
-                lbl += f" {A.GRN}(recommended){A.RST}"
-            lines.append(draw_box_line(f"   {num}  {lbl}", cols))
-            desc = cfg["desc"]
-            if len(cfg.get("ports", [])) > 1:
-                desc += f"  (ports: {', '.join(str(p) for p in cfg['ports'])})"
-            lines.append(draw_box_line(f"      {A.DIM}{desc}{A.RST}", cols))
-            lines.append(draw_box_line("", cols))
-
-        lines.append(draw_box_sep(cols))
-        lines.append(draw_box_line(f" {A.DIM}[1-4] Select   [B] Back   [Q] Quit{A.RST}", cols))
-        lines.append(draw_box_bottom(cols))
-
-        _w("\n".join(lines) + "\n")
-        _fl()
-
-        key = _read_key_blocking()
+            hint = f" {A.GRN}(recommended){A.RST}" if name == "normal" else ""
+            content += [f"   {A.CYN}{A.BOLD}{key}{A.RST}  {A.BOLD}{cfg['label']}{A.RST}{hint}",
+                        f"      {A.DIM}{cfg['desc']}{A.RST}", ""]
+        content += [None, f" {A.CYN}[1-4]{A.RST} Select  {A.CYN}[B]{A.RST} Back  {A.CYN}[Q]{A.RST} Quit"]
+        _draw_screen(content)
+        key = _wait_key()
         if key in ("q", "ctrl-c"):
             return None
         if key in ("b", "esc"):
             return "__back__"
-        if key == "1":
-            return "quick"
-        if key == "2" or key == "enter":
+        if key == "enter":
             return "normal"
-        if key == "3":
-            return "full"
-        if key == "4":
-            return "mega"
+        if key in tuple("1234"):
+            return names[int(key) - 1]
 
 
 def _draw_clean_progress(cs: CleanScanState):
     """Draw live progress screen for clean IP scan."""
     cols, rows = term_size()
     W = cols - 2
-    out: List[str] = []
-
-    def bx(c: str):
-        out.append(f"{A.CYN}║{A.RST}" + c + " " * max(0, W - _vl(c)) + f"{A.CYN}║{A.RST}")
-
-    out.append(f"{A.CYN}╔{'═' * W}╗{A.RST}")
     elapsed = _fmt_elapsed(time.monotonic() - cs.start_time) if cs.start_time else "0s"
     title = f" {A.BOLD}{A.WHT}Finding Clean Cloudflare IPs{A.RST}"
-    right = f"{A.DIM}{elapsed}  |  ^C stop{A.RST}"
-    bx(title + " " * max(1, W - _vl(title) - _vl(right)) + right)
-    out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-
     pct = cs.done * 100 // max(1, cs.total)
-    bw = max(1, min(30, W - 40))
-    filled = int(bw * pct / 100)
-    bar = f"{A.GRN}{'█' * filled}{A.DIM}{'░' * (bw - filled)}{A.RST}"
-    bx(f" Probing [{bar}] {cs.done:,}/{cs.total:,}  {pct}%")
-
-    found_line = f" {A.GRN}Found: {cs.found:,} clean IPs{A.RST}"
+    count = f"{cs.done:,}/{cs.total:,}  {pct}%"
+    bw = max(5, min(30, W - 14 - len(count)))
+    filled = bw * pct // 100
+    found = f" {A.GRN}Found: {cs.found:,} clean IPs{A.RST}"
     if cs.results:
-        best_lat = cs.results[0][1]
-        found_line += f"   {A.DIM}Best: {best_lat:.0f}ms{A.RST}"
-    bx(found_line)
-
-    out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-    bx(f" {A.BOLD}Top IPs found (by latency):{A.RST}")
-
-    vis = min(15, rows - 12)
-    if cs.results:
-        for i, (ip, lat) in enumerate(cs.results[:vis]):
-            bx(f"   {A.CYN}{i+1:>3}.{A.RST} {ip:<22} {A.GRN}{lat:>6.0f}ms{A.RST}")
-    else:
-        bx(f"   {A.DIM}Scanning...{A.RST}")
-
-    # Fill remaining space
-    used = len(cs.results[:vis]) if cs.results else 1
-    for _ in range(vis - used):
-        bx("")
-
-    out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-    bx(f" {A.DIM}Press Ctrl+C to stop early and show results{A.RST}")
-    out.append(f"{A.CYN}╚{'═' * W}╝{A.RST}")
-
-    _w(A.HOME)
-    _w("\n".join(out) + "\n")
-    _fl()
+        found += f"   {A.DIM}Best: {cs.results[0][1]:.0f}ms{A.RST}"
+    vis = max(1, rows - 11)
+    top = [f"   {A.CYN}{i:>3}.{A.RST} {ip:<22} {A.GRN}{lat:>6.0f}ms{A.RST}"
+           for i, (ip, lat) in enumerate(cs.results[:vis], 1)] or [f"   {A.DIM}Scanning...{A.RST}"]
+    _draw_screen([
+        _fit(title, W - len(elapsed) - 1) + f"{A.DIM}{elapsed}{A.RST}", None,
+        f" Probing [{A.GRN}{'█' * filled}{A.DIM}{'░' * (bw - filled)}{A.RST}] {count}",
+        found, None, f" {A.BOLD}Fastest so far:{A.RST}", *top, *[""] * (vis - len(top)), None,
+        f" {A.DIM}Press Ctrl+C to stop early and keep the results{A.RST}",
+    ])
 
 
-def _clean_show_results(results: List[Tuple[str, float]], elapsed: str) -> Optional[str]:
-    """Show clean IP results with j/k scrolling. Returns action string or None."""
-    MAX_SHOW = 300
-    display = results[:MAX_SHOW]
+def _clean_show_results(results: List[Tuple[str, float]], elapsed: str,
+                        saved: str, template: str = "") -> Optional[Tuple[str, str]]:
+    """Scrollable list of clean IPs. Returns ("template", uri), or None to go back.
+
+    *saved* says where the list was stored."""
     offset = 0
-
     while True:
-        _w(A.CLR + A.HOME + A.HIDE)
-        cols, rows = term_size()
-        lines = draw_menu_header(cols)
-
+        _, rows = term_size()
+        vis = max(1, rows - 11)
+        offset = _scroll("", offset, len(results), vis)
+        page = results[offset:offset + vis]
         if results:
-            lines.append(draw_box_line(
-                f" {A.BOLD}{A.GRN}Scan Complete!{A.RST}  "
-                f"Found {A.BOLD}{len(results):,}{A.RST} clean IPs in {elapsed}", cols))
+            content: List[Optional[str]] = [
+                f" {A.BOLD}{A.GRN}Found {len(results):,} clean IPs{A.RST} in {elapsed}",
+                f" {saved}", None,
+                f" {A.BOLD}{'#':>6}  {'Address':<22} {'Latency':>8}{A.RST}",
+                f" {A.DIM}{'─' * 6}  {'─' * 22} {'─' * 8}{A.RST}",
+            ]
+            keys = (f" {A.CYN}[T]{A.RST} Speed test with a config  {A.CYN}[S]{A.RST} Save as  "
+                    f"{A.CYN}[B]{A.RST} Back")
         else:
-            lines.append(draw_box_line(f" {A.YEL}Scan Complete — no clean IPs found.{A.RST}", cols))
-        lines.append(draw_box_sep(cols))
+            content = [f" {A.YEL}No clean IPs found{A.RST} in {elapsed}", None]
+            keys = f" {A.CYN}[B]{A.RST} Back"
+        content += [f" {i:>6}  {ip:<22} {A.GRN}{lat:>6.0f}ms{A.RST}"
+                    for i, (ip, lat) in enumerate(page, offset + 1)]
+        content += [None, keys]
+        if len(results) > vis:
+            content.append(f" {A.CYN}[J/K ↓/↑]{A.RST} Scroll  {A.CYN}[N/P]{A.RST} Page  "
+                           f"{A.DIM}{offset + 1}-{offset + len(page)} of {len(results):,}{A.RST}")
+        _draw_screen(content)
 
-        if display:
-            # header + separator = 2 rows, footer area = 5 rows, menu header = 3 rows
-            vis = max(5, rows - 13)
-            end = min(len(display), offset + vis)
-
-            hdr = f" {A.BOLD}{'#':>4}  {'Address':<22} {'Latency':>8}{A.RST}"
-            if len(display) > vis:
-                pos = f"{A.DIM}[{offset+1}-{end} of {len(display)}"
-                if len(results) > MAX_SHOW:
-                    pos += f", {len(results):,} total"
-                pos += f"]{A.RST}"
-                hdr += " " * max(1, cols - 2 - _vl(hdr) - _vl(pos) - 1) + pos
-            lines.append(draw_box_line(hdr, cols))
-            lines.append(draw_box_line(
-                f" {A.DIM}{'─'*4}  {'─'*22} {'─'*8}{A.RST}", cols))
-
-            for i in range(offset, end):
-                ip, lat = display[i]
-                lines.append(draw_box_line(
-                    f" {i+1:>4}  {ip:<22} {A.GRN}{lat:>6.0f}ms{A.RST}", cols))
-
-        lines.append(draw_box_line("", cols))
-        lines.append(draw_box_sep(cols))
-        ft = ""
-        if results:
-            ft += f" {A.CYN}[S]{A.RST} Save all  {A.CYN}[T]{A.RST} Template+SpeedTest  "
-        ft += f" {A.CYN}[B]{A.RST} Back"
-        lines.append(draw_box_line(ft, cols))
-        if display and len(display) > vis:
-            lines.append(draw_box_line(
-                f" {A.DIM}j/↓ down  k/↑ up  n/p page down/up{A.RST}", cols))
-        lines.append(draw_box_bottom(cols))
-
-        _w("\n".join(lines) + "\n")
-        _fl()
-
-        key = _read_key_blocking()
+        key = _wait_key()
         if key in ("b", "esc", "q", "ctrl-c"):
-            return "back"
-        if key in ("j", "down"):
-            vis = max(5, rows - 13)
-            offset = min(offset + 1, max(0, len(display) - vis))
-            continue
-        if key in ("k", "up"):
-            offset = max(0, offset - 1)
-            continue
-        if key == "n":
-            vis = max(5, rows - 13)
-            offset = min(offset + vis, max(0, len(display) - vis))
-            continue
-        if key == "p":
-            vis = max(5, rows - 13)
-            offset = max(0, offset - vis)
-            continue
+            return None
+        offset = _scroll(key, offset, len(results), vis)
         if key == "s" and results:
-            return "save"
-        if key == "t" and results:
-            _w(A.SHOW)
-            _w(f"\n {A.BOLD}{A.CYN}Speed Test with Clean IPs{A.RST}\n")
-            _w(f" {A.DIM}Paste a VLESS/VMess config URI. The address in it will be{A.RST}\n")
-            _w(f" {A.DIM}replaced with each clean IP, then all configs get speed-tested.{A.RST}\n\n")
-            _restore_console_input()
-            _w(f" {A.CYN}Template:{A.RST} ")
-            _fl()
-            try:
-                tpl = input().strip()
-            except (EOFError, KeyboardInterrupt, OSError):
-                continue
-            if not tpl or not parse_config(tpl):
-                _w(f" {A.RED}Invalid VLESS/VMess URI.{A.RST}\n")
-                _fl()
-                time.sleep(1.5)
-                continue
-            return f"template:{tpl}"
+            _form("Save clean IPs")
+            path = _tui_prompt_text("File name:")
+            if path:
+                saved = _save_clean_ips(results, os.path.expanduser(path))
+        elif key == "t" and results:
+            if not template:
+                _form("Speed test with clean IPs",
+                      "Paste a VLESS/VMess link. Its address is replaced with",
+                      "each clean IP, then all of them get tested.")
+                template = _tui_prompt_text("Link:") or ""
+                if template and not parse_config(template):
+                    _notice("This is not a valid VLESS/VMess link.")
+                    template = ""
+            if template:
+                return "template", template
 
 
-async def tui_run_clean_finder() -> Optional[Tuple[str, str]]:
-    """Run the clean IP finder flow. Returns (input_method, input_value) or None."""
+def _save_clean_ips(results: List[Tuple[str, float]], path: str) -> str:
+    """Write one address per line. Returns a line that says how it went."""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(f"{ip}\n" for ip, _ in results)
+    except OSError as e:
+        return f"{A.RED}Could not save {_clean(path)}: {e.strerror}{A.RST}"
+    return f"{A.DIM}Saved to {_clean(path)}{A.RST}"
 
-    mode = _clean_pick_mode()
-    if mode is None:
-        return None
-    if mode == "__back__":
-        return ("__back__", "")
 
+async def tui_run_clean_finder(args) -> Optional[Tuple[str, object]]:
+    """Run the clean IP finder. Returns the next menu action, or None to go back."""
+    subnets = CF_SUBNETS
+    if args.subnets:
+        subnets, _ = load_subnets(args.subnets)
+        if not subnets:
+            _notice("--subnets has no usable IPv4 range.")
+            return None
+    mode = args.clean_mode
+    if not args._clean_mode_set:
+        mode = _clean_pick_mode()
+        if mode is None:
+            return "quit", ""
+        if mode == "__back__":
+            return None
     scan_cfg = CLEAN_MODES[mode]
 
-    # Generate IPs
-    _w(A.CLR + A.HOME)
-    cols, _ = term_size()
-    lines = draw_menu_header(cols)
-    lines.append(draw_box_line(
-        f" {A.BOLD}Generating IPs from {len(CF_SUBNETS)} Cloudflare ranges...{A.RST}", cols))
-    lines.append(draw_box_bottom(cols))
-    _w("\n".join(lines) + "\n")
-    _fl()
-
-    ips = generate_cf_ips(CF_SUBNETS, scan_cfg["sample"])
-    ports = scan_cfg.get("ports", [443])
+    _draw_screen([f" {A.BOLD}{A.WHT}Find Clean Cloudflare IPs{A.RST}", None,
+                  f" Preparing the IP list from {len(subnets)} range(s)..."])
+    ips = generate_cf_ips(subnets, scan_cfg["sample"])
+    ports = scan_cfg["ports"]
     _dbg(f"CLEAN: Generated {len(ips):,} IPs × {len(ports)} port(s), sample={scan_cfg['sample']}")
 
-    # Run scan with live progress
     cs = CleanScanState()
-    scan_task = asyncio.ensure_future(
-        scan_clean_ips(
-            ips, workers=scan_cfg["workers"], timeout=5.0,
-            validate=scan_cfg["validate"], cs=cs, ports=ports,
-        )
-    )
 
-    old_sigint = signal.getsignal(signal.SIGINT)
-    _loop = asyncio.get_running_loop()
-    def _sig(sig, frame):
+    def _stop():
         cs.interrupted = True
-        _loop.call_soon_threadsafe(scan_task.cancel)
-    signal.signal(signal.SIGINT, _sig)
 
-    _w(A.CLR + A.HIDE)
-    try:
-        while not scan_task.done():
-            _draw_clean_progress(cs)
-            await asyncio.sleep(0.3)
-    except asyncio.CancelledError:
-        pass
-    except Exception as e:
-        _dbg(f"CLEAN: progress loop error: {e}")
-    finally:
-        signal.signal(signal.SIGINT, old_sigint)
-
-    try:
-        results = await scan_task
-    except asyncio.CancelledError:
+    results = await _run_live(
+        scan_clean_ips(ips, workers=scan_cfg["workers"], timeout=args.timeout,
+                       validate=scan_cfg["validate"], cs=cs, ports=ports),
+        lambda: _draw_clean_progress(cs), _stop)
+    if results is None:
         results = sorted(cs.all_results or cs.results, key=lambda x: x[1])
-    except Exception as e:
-        _dbg(f"CLEAN: scan_task error: {e}")
-        results = sorted(cs.all_results or cs.results, key=lambda x: x[1])
-
-    elapsed = _fmt_elapsed(time.monotonic() - cs.start_time) if cs.start_time > 0 else "0s"
+    elapsed = _fmt_elapsed(time.monotonic() - cs.start_time) if cs.start_time else "0s"
     _dbg(f"CLEAN: Done in {elapsed}. Found {len(results):,} / {len(ips):,}")
 
-    # Show results and get user action
-    action = _clean_show_results(results, elapsed)
-
-    if action is None or action == "back":
-        return ("__back__", "")
-
-    if action == "save":
-        try:
-            os.makedirs(RESULTS_DIR, exist_ok=True)
-            path = os.path.abspath(_results_path("clean_ips.txt"))
-            with open(path, "w", encoding="utf-8") as f:
-                for ip, lat in results:
-                    f.write(f"{ip}\n")
-            _w(f"\n {A.GRN}Saved {len(results):,} IPs to {path}{A.RST}\n")
-        except Exception as e:
-            _w(f"\n {A.RED}Save error: {e}{A.RST}\n")
-        _w(f" {A.DIM}Press any key...{A.RST}\n")
-        _fl()
-        _wait_any_key()
-        return ("__back__", "")
-
-    if action.startswith("template:"):
-        template_uri = action[9:]
-        try:
-            os.makedirs(RESULTS_DIR, exist_ok=True)
-            path = os.path.abspath(_results_path("clean_ips.txt"))
-            with open(path, "w", encoding="utf-8") as f:
-                for ip, lat in results:
-                    f.write(f"{ip}\n")
-        except Exception as e:
-            _w(f"\n {A.RED}Save error: {e}{A.RST}\n")
-            _fl()
-            time.sleep(2)
-            return ("__back__", "")
-        return ("template", f"{template_uri}|||{path}")
-
-    return None
+    path = os.path.join(RESULTS_DIR, "clean_ips.txt")
+    saved = _save_clean_ips(results, path) if results else ""
+    action = _clean_show_results(results, elapsed, saved, args.template or "")
+    # The list itself goes along: the file may not exist (read-only folder)
+    return ("template", (action[1], path, [ip for ip, _ in results])) if action else None
 
 
-def _tui_prompt_text(label: str) -> Optional[str]:
-    """Show cursor, prompt for text input, return stripped text or None."""
+def _tui_prompt_text(label: str, default: Optional[str] = None) -> Optional[str]:
+    """Ask for a line of text. Returns *default* for an empty line, None if cancelled."""
     _w(A.SHOW)
     _restore_console_input()
     _w(f"\n {A.CYN}{label}{A.RST} ")
     _fl()
     try:
-        val = input().strip()
+        val = _ask()
     except (EOFError, KeyboardInterrupt, OSError):
         return None
-    return val if val else None
+    _flush_stdin()  # further lines of a paste are not menu keys
+    return None if val == "\x1b" else val or default  # Esc, Enter
 
 
-def tui_pick_file() -> Optional[Tuple[str, str]]:
-    """Interactive file/input picker. Returns (method, value) or None.
-    method is one of: 'file', 'sub', 'template'.
-    For 'file': value is the file path.
-    For 'sub': value is the subscription URL.
-    For 'template': value is 'template_uri|||address_file_path'.
-    """
-    enable_ansi()
+def _tui_prompt_file(label: str) -> Optional[str]:
+    """Ask for an existing file. Returns its path or None."""
+    path = _tui_prompt_text(label)
+    if path is None:
+        return None
+    path = os.path.expanduser(path.strip("'\""))
+    if os.path.isfile(path):
+        return path
+    _notice(f"File not found: {path}")
+    return None
+
+
+def tui_pick_file() -> Optional[Tuple[str, object]]:
+    """Main menu. Returns (action, value) or None to quit.
+
+    The value is a path for 'file', a URL for 'sub', (link, address file) for
+    'template' and '' for the tools."""
+    linux = sys.platform == "linux"
+    remote = [
+        ("s", "🔗", "Subscription URL", "Fetch configs from a URL", "sub"),
+        ("p", "📂", "Enter File Path", "Load a file from anywhere", "file"),
+    ]
+    tools = [
+        ("t", "🧩", "Template + Addresses", "Test one config against many IPs", "template"),
+        ("f", "🔍", "Clean IP Finder", "Scan Cloudflare IP ranges", "find_clean"),
+        ("x", "⚡", "Xray Pipeline Test", "Test a config through a real tunnel", "pipeline"),
+        *([("d", "🚀", "Deploy Xray Server", "Install Xray on this Linux server", "deploy")] if linux else []),
+        ("o", "☁", "Worker Proxy", "New workers.dev address for a config", "worker_proxy"),
+        ("w", "🛡️", "WARP WireGuard Gen", "Create a free WARP WireGuard profile", "warp_gen"),
+        ("g", "📡", "Local Sub Server", "Serve the best configs over HTTP", "serve_sub"),
+        ("l", "🧹", "Sub Deduplicator", "Remove duplicate and broken links", "clean_subs"),
+        ("i", "🕵️", "Config Inspector", "Check a link for mistakes", "inspect"),
+        *([("c", "🔧", "Connection Manager", "Manage the Xray server on this machine", "connection_manager")]
+          if linux else []),
+    ]
+    actions = {key: action for key, _, _, _, action in remote + tools}
     files = find_config_files()
 
     while True:
-        _w(A.CLR + A.HOME + A.HIDE)
         cols, rows = term_size()
         W = cols - 2
 
-        out: List[str] = []
-        def bx(c: str):
-            pad = " " * max(0, W - _vl(c))
-            out.append(f"{A.CYN}║{A.RST}{c}{pad}\033[{W + 2}G{A.CYN}║{A.RST}")
+        def section(title: str) -> str:
+            return f" {A.DIM}── {A.BOLD}{A.WHT}{title}{A.RST} {A.DIM}{'─' * max(1, W - 6 - _vl(title))}{A.RST}"
 
-        # Single clean box — no internal double-line separators
-        out.append(f"{A.CYN}╔{'═' * W}╗{A.RST}")
-        title = f" ⚡ {A.BOLD}{A.WHT}cfray{A.RST} {A.DIM}v{VERSION}{A.RST}"
-        subtitle = f"{A.DIM}Cloudflare Config Scanner{A.RST}"
-        bx(title + "  " + subtitle)
-        bx("")
+        def item(key: str, icon: str, name: str) -> str:
+            return f"  {A.CYN}{A.BOLD}{key}{A.RST}.  {_fit(icon, 2)} {A.WHT}{name}{A.RST}"
 
-        # Section: Local Files
-        bx(f" {A.DIM}── {A.BOLD}{A.WHT}📁 LOCAL FILES{A.RST} {A.DIM}{'─' * max(1, W - 19)}{A.RST}")
-        if files:
-            for i, (path, ftype, count) in enumerate(files[:9]):
-                num = f" {A.CYN}{A.BOLD}{i + 1}{A.RST}."
-                name = os.path.basename(path)
-                desc = f"{A.DIM}{ftype}, {count} entries{A.RST}"
-                bx(f" {num}  📄 {name:<28} {desc}")
+        # Without room for a row per tool, show the names in two columns
+        want = min(10, len(files)) or 1
+        compact = 8 + len(remote) + len(tools) + want > rows
+        used = 7 + (len(remote) + len(tools) + 1) // 2 if compact else 8 + len(remote) + len(tools)
+        room = max(1, rows - used)
+        shown = files[:9] if len(files) <= min(9, room) else files[:min(9, max(1, room - 1))]
+
+        content: List[Optional[str]] = [
+            f" ⚡ {A.BOLD}{A.WHT}cfray{A.RST} {A.DIM}v{VERSION}  Cloudflare Config Scanner{A.RST}",
+            "", section("📁 LOCAL FILES"),
+        ]
+        name_w = max(20, min(60, W - 32))
+        for i, (path, ftype, count) in enumerate(shown, 1):
+            content.append(_fit(item(str(i), "📄", _clean(os.path.basename(path))), name_w + 9)
+                           + f" {A.DIM}{ftype} ({count}){A.RST}")
+        if len(files) > len(shown):
+            content.append(f"      {A.DIM}+{len(files) - len(shown)} more: use [p] and type the name{A.RST}")
+        if not files:
+            content.append(f"    {A.DIM}No config files (.txt, .json) in this folder{A.RST}")
+        content.append("")
+        if compact:
+            both = [item(key, icon, name) for key, icon, name, _, _ in remote + tools]
+            both.append("")
+            content.append(section("🔧 SOURCES & TOOLS"))
+            content += [_fit(both[i], W // 2) + both[i + 1] for i in range(0, len(both) - 1, 2)]
         else:
-            bx(f"    {A.DIM}No config files found in current directory{A.RST}")
-            bx(f"    {A.DIM}Drop .txt or .json files here, or use options below{A.RST}")
-        bx("")
+            for title, items in (("🌐 REMOTE SOURCES", remote), ("🔧 TOOLS", tools)):
+                content.append(section(title))
+                content += [f"{_fit(item(key, icon, name), 34)}{A.DIM}{desc}{A.RST}"
+                            for key, icon, name, desc, _ in items]
+                content.append("")
+        content += [f" {A.DIM}{'─' * (W - 2)}{A.RST}", f" {A.DIM}[h] ❓ Help    [q] 🚪 Quit{A.RST}"]
+        _draw_screen(content)
 
-        # Section: Remote Sources
-        bx(f" {A.DIM}── {A.BOLD}{A.WHT}🌐 REMOTE SOURCES{A.RST} {A.DIM}{'─' * max(1, W - 22)}{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}s{A.RST}.  🔗 {A.WHT}Subscription URL{A.RST}        {A.DIM}Fetch configs from remote URL{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}p{A.RST}.  📂 {A.WHT}Enter File Path{A.RST}         {A.DIM}Load from custom file path{A.RST}")
-        bx("")
-
-        # Section: Tools
-        bx(f" {A.DIM}── {A.BOLD}{A.WHT}🔧 TOOLS{A.RST} {A.DIM}{'─' * max(1, W - 13)}{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}t{A.RST}.  🧩 {A.WHT}Template + Addresses{A.RST}    {A.DIM}Test one config against many IPs{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}f{A.RST}.  🔍 {A.WHT}Clean IP Finder{A.RST}         {A.DIM}Scan Cloudflare IP ranges{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}x{A.RST}.  ⚡ {A.WHT}Xray Pipeline Test{A.RST}    {A.DIM}Smart: probe → validate → expand → speed{A.RST}")
-        if sys.platform == "linux":
-            bx(f"  {A.CYN}{A.BOLD}d{A.RST}.  🚀 {A.WHT}Deploy Xray Server{A.RST}    {A.DIM}Install Xray on Linux VPS{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}o{A.RST}.  ☁  {A.WHT}Worker Proxy{A.RST}          {A.DIM}Fresh workers.dev SNI for any VLESS config{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}w{A.RST}.  🛡️  {A.WHT}WARP WireGuard Gen{A.RST}    {A.DIM}Generate free anonymous WARP+ VPN config{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}g{A.RST}.  📡 {A.WHT}Local Sub Server{A.RST}      {A.DIM}Host scanned configs via HTTP server{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}l{A.RST}.  🧹 {A.WHT}Sub Deduplicator{A.RST}      {A.DIM}Clean & remove duplicate subscription links{A.RST}")
-        bx(f"  {A.CYN}{A.BOLD}i{A.RST}.  🕵️  {A.WHT}Config Inspector{A.RST}      {A.DIM}Deep diagnostic check & syntax validator{A.RST}")
-        if sys.platform == "linux":
-            bx(f"  {A.CYN}{A.BOLD}c{A.RST}.  🔧 {A.WHT}Connection Manager{A.RST}    {A.DIM}Manage existing Xray server configs{A.RST}")
-        bx("")
-        bx(f" {A.DIM}{'─' * (W - 2)}{A.RST}")
-        bx(f" {A.DIM}[h] ❓ Help    [q] 🚪 Quit{A.RST}")
-        out.append(f"{A.CYN}╚{'═' * W}╝{A.RST}")
-
-        _w("\n".join(out) + "\n")
-        _fl()
-
-        key = _read_key_blocking()
-        if key in ("q", "ctrl-c", "esc"):
-            _w(A.SHOW)
-            _fl()
+        key = _wait_key()
+        if key in ("q", "ctrl-c"):
             return None
         if key == "h":
             tui_show_guide()
             files = find_config_files()
-            continue
-        if key == "p":
-            path = _tui_prompt_text("Enter file path:")
-            if path is None:
-                continue
-            if os.path.isfile(path):
-                return ("file", path)
-            _w(f" {A.RED}File not found.{A.RST}\n")
-            _fl()
-            time.sleep(1)
-            continue
-        if key == "s":
-            _w(A.SHOW)
-            _w(f"\n {A.BOLD}{A.CYN}Subscription URL{A.RST}\n")
-            _w(f" {A.DIM}Paste a URL that contains VLESS/VMess configs (plain text or base64).{A.RST}\n")
-            _w(f" {A.DIM}Example: https://example.com/sub.txt{A.RST}\n\n")
-            _fl()
+        elif key == "p":
+            _form("Load a config file")
+            path = _tui_prompt_file("Path:")
+            if path:
+                return "file", path
+        elif key == "s":
+            _form("Subscription URL",
+                  "A URL that returns VLESS/VMess links (plain or base64).",
+                  "Example: https://example.com/sub.txt")
             url = _tui_prompt_text("URL:")
-            if url is None:
-                continue
-            if not url.lower().startswith(("http://", "https://")):
-                _w(f" {A.RED}URL must start with http:// or https://{A.RST}\n")
-                _fl()
-                time.sleep(1.5)
-                continue
-            return ("sub", url)
-        if key == "t":
-            _w(A.SHOW)
-            _w(f"\n {A.BOLD}{A.CYN}Template + Address List{A.RST}\n")
-            _w(f" {A.DIM}This mode takes ONE working config and a list of Cloudflare IPs/domains.{A.RST}\n")
-            _w(f" {A.DIM}It replaces the address in your config with each IP from the list,{A.RST}\n")
-            _w(f" {A.DIM}then tests all of them to find the fastest.{A.RST}\n\n")
-            _w(f" {A.BOLD}Step 1:{A.RST} {A.CYN}Paste your VLESS/VMess config URI:{A.RST}\n")
-            _w(f" {A.DIM}(a full vless://... or vmess://... URI){A.RST}\n ")
-            _restore_console_input()
-            _fl()
-            try:
-                tpl = input().strip()
-            except (EOFError, KeyboardInterrupt, OSError):
-                continue
-            if not tpl or not parse_config(tpl):
-                _w(f" {A.RED}Invalid VLESS/VMess URI.{A.RST}\n")
-                _fl()
-                time.sleep(1.5)
-                continue
-            _w(f"\n {A.BOLD}Step 2:{A.RST} {A.CYN}Enter path to address list file:{A.RST}\n")
-            _w(f" {A.DIM}(a .txt file with one IP or domain per line){A.RST}\n")
-            _fl()
-            addr_path = _tui_prompt_text("Path:")
-            if addr_path is None:
-                continue
-            if not os.path.isfile(addr_path):
-                _w(f" {A.RED}File not found.{A.RST}\n")
-                _fl()
-                time.sleep(1)
-                continue
-            return ("template", f"{tpl}|||{addr_path}")
-        if key == "f":
-            return ("find_clean", "")
-        if key == "x":
-            return ("pipeline", "")
-        if key == "d" and sys.platform == "linux":
-            return ("deploy", "")
-        if key == "o":
-            return ("worker_proxy", "")
-        if key == "w":
-            return ("warp_gen", "")
-        if key == "g":
-            return ("serve_sub", "")
-        if key == "l":
-            return ("clean_subs", "")
-        if key == "i":
-            return ("inspect", "")
-        if key == "c" and sys.platform == "linux":
-            return ("connection_manager", "")
-        if key.isdigit() and 1 <= int(key) <= len(files):
-            return ("file", files[int(key) - 1][0])
+            if url and url.lower().startswith(("http://", "https://")):
+                return "sub", url
+            if url:
+                _notice("The URL must start with http:// or https://")
+        elif key == "t":
+            _form("Template + Address List",
+                  "Takes one working config and a list of IPs or domains,",
+                  "puts each address into the config and tests them all.")
+            tpl = _tui_prompt_text("Step 1, VLESS/VMess link:")
+            if tpl and not parse_config(tpl):
+                _notice("This is not a valid VLESS/VMess link.")
+            elif tpl:
+                path = _tui_prompt_file("Step 2, file with one address per line:")
+                if path:
+                    return "template", (tpl, path)
+        elif key in actions:
+            return actions[key], ""
+        elif key in tuple("123456789"[:len(shown)]):
+            return "file", files[int(key) - 1][0]
 
 
 def tui_pick_mode() -> Optional[str]:
-    """Interactive mode picker. Returns mode name or None."""
+    """Interactive mode picker. Returns mode, '__back__' or None (quit)."""
+    names = ["quick", "normal", "thorough"]
     while True:
-        _w(A.CLR + A.HOME + A.HIDE)
-        cols, _ = term_size()
-        lines = draw_menu_header(cols)
-        lines.append(draw_box_line(f" {A.BOLD}Select scan mode:{A.RST}", cols))
-        lines.append(draw_box_line("", cols))
-
-        modes = [("quick", "1"), ("normal", "2"), ("thorough", "3")]
-        for name, key in modes:
+        content: List[Optional[str]] = [f" {A.BOLD}{A.WHT}Select scan mode{A.RST}", None, ""]
+        for key, name in enumerate(names, 1):
             p = PRESETS[name]
-            num = f"{A.CYN}{A.BOLD}{key}{A.RST}"
-            lbl = f"{A.BOLD}{p['label']}{A.RST}"
-            if name == "normal":
-                lbl += f" {A.GRN}(recommended){A.RST}"
-            lines.append(draw_box_line(f"   {num}  {lbl}", cols))
-            lines.append(
-                draw_box_line(f"      {A.DIM}{p['desc']}{A.RST}", cols)
-            )
-            lines.append(
-                draw_box_line(
-                    f"      {A.DIM}Data: {p['data']}  |  Est. time: {p['time']}{A.RST}",
-                    cols,
-                )
-            )
-            lines.append(draw_box_line("", cols))
-
-        lines.append(draw_box_sep(cols))
-        lines.append(
-            draw_box_line(
-                f" {A.DIM}[1-3] Select   [B] Back   [Q] Quit{A.RST}", cols
-            )
-        )
-        lines.append(draw_box_bottom(cols))
-
-        _w("\n".join(lines) + "\n")
-        _fl()
-
-        key = _read_key_blocking()
+            hint = f" {A.GRN}(recommended){A.RST}" if name == "normal" else ""
+            content += [f"   {A.CYN}{A.BOLD}{key}{A.RST}  {A.BOLD}{p['label']}{A.RST}{hint}",
+                        f"      {A.DIM}{p['desc']}{A.RST}",
+                        f"      {A.DIM}Data: {p['data']}  |  Est. time: {p['time']}{A.RST}", ""]
+        content += [None, f" {A.CYN}[1-3]{A.RST} Select  {A.CYN}[B]{A.RST} Back  {A.CYN}[Q]{A.RST} Quit"]
+        _draw_screen(content)
+        key = _wait_key()
         if key in ("q", "ctrl-c"):
-            _w(A.SHOW)
-            _fl()
             return None
-        if key == "b":
+        if key in ("b", "esc"):
             return "__back__"
-        if key == "1":
-            return "quick"
-        if key == "2" or key == "enter":
+        if key == "enter":
             return "normal"
-        if key == "3":
-            return "thorough"
+        if key in tuple("123"):
+            return names[int(key) - 1]
 
 
 class XrayDashboard:
@@ -5324,6 +4834,8 @@ class XrayDashboard:
         self.xst = xst
         self.sort = "score"
         self.offset = 0
+        self.page = 1  # rows of the table that fit on the screen
+        self.size = (0, 0)
 
     def _bar(self, cur: int, tot: int, w: int = 24) -> str:
         if tot == 0:
@@ -5332,706 +4844,610 @@ class XrayDashboard:
         f = int(w * p)
         return f"{A.GRN}{'█' * f}{A.DIM}{'░' * (w - f)}{A.RST}"
 
+    def _rows(self) -> List[XrayVariation]:
+        """Variations in display order; the ones that work come first."""
+        if self.sort == "latency":
+            return sorted(self.xst.variations, key=lambda v: (not v.alive, v.connect_ms))
+        return sorted(self.xst.variations, key=lambda v: (not v.alive, -v.score))
+
+    def _stage_line(self, stage: dict, bar_w: int) -> str:
+        xst, status = self.xst, stage["status"]
+        label = f"{stage['label']:<18}"
+        if status == "pending":
+            return f" {A.DIM}o {label} waiting{A.RST}"
+        if status == "active":
+            pct = xst.done_count * 100 // max(1, xst.total)
+            return (f" {A.GRN}>{A.RST} {A.BOLD}{label}{A.RST}[{self._bar(xst.done_count, xst.total, bar_w)}] "
+                    f"{xst.done_count}/{xst.total}  {pct}%")
+        text = {
+            "ip_scan": f"{len(xst.live_ip_ports)} IPs answer",
+            "base_test": f"{len(xst.working_ips)} IPs work",
+            "expansion": f"{xst.alive_count} variations work in total",
+        }.get(stage["name"], "done")
+        mark, color = {"done": ("v", A.GRN), "failed": ("x", A.RED), "skipped": ("-", A.DIM)}.get(status, ("!", A.YEL))
+        if status in ("interrupted", "skipped"):
+            text = "stopped" if status == "interrupted" else "nothing to do"
+        return f" {color}{mark}{A.RST} {label}{color}{text}{A.RST}"
+
     def draw(self):
         cols, rows = term_size()
         W = cols - 2
         xst = self.xst
+        _xray_calc_scores(xst)
+        sep = f"{A.CYN}╠{'═' * W}╣{A.RST}"
 
-        # Live-score alive variations that don't have a score yet
-        for _v in xst.variations:
-            if _v.alive and _v.score == 0 and _v.connect_ms > 0:
-                cms = _v.connect_ms if _v.connect_ms >= 0 else 1000
-                tms = _v.ttfb_ms if _v.ttfb_ms >= 0 else 1000
-                _lat = max(0.0, 100.0 - cms / 10.0)
-                _ttfb = max(0.0, 100.0 - tms / 5.0)
-                if _v.native_tested or _v.speed_mbps < 0.01:
-                    _v.score = round(_lat * 0.55 + _ttfb * 0.45, 1)
-                else:
-                    _spd = min(100.0, _v.speed_mbps * 20.0)
-                    _v.score = round(_lat * 0.35 + _spd * 0.50 + _ttfb * 0.15, 1)
+        def bx(c: str) -> str:
+            return f"{A.CYN}║{A.RST}{_fit(c, W)}{A.CYN}║{A.RST}"
 
-        out: List[str] = []
+        def wrap(text: str) -> List[str]:
+            return textwrap.wrap(_clean(text), max(10, W - 2))[:3]
 
-        def bx(c: str):
-            pad = " " * max(0, W - _vl(c))
-            out.append(f"{A.CYN}║{A.RST}{c}{pad}\033[{W + 2}G{A.CYN}║{A.RST}")
+        secs = (xst.end_time or time.monotonic()) - xst.start_time if xst.start_time else 0
+        right = f"{A.DIM}{_fmt_elapsed(secs)}{'' if xst.finished else '  |  ^C stop'} {A.RST}"
+        n_alive = xst.alive_count
+        top = [
+            f"{A.CYN}╔{'═' * W}╗{A.RST}",
+            bx(_fit(f" {A.BOLD}{A.WHT}Xray Pipeline Test{A.RST}", W - _vl(right)) + right),
+            sep,
+            bx(f" {A.DIM}Config:{A.RST} {_clean(xst.source_uri)}"),
+            bx(f" {A.DIM}Tested:{A.RST} {len(xst.variations)}  {A.GRN}{n_alive} work{A.RST}  "
+               f"{A.RED}{len(xst.variations) - n_alive} dead{A.RST}"),
+        ]
+        top += [bx(self._stage_line(s, max(1, min(24, W - 50)))) for s in xst.pipeline_stages]
+        if xst.preflight_warning:
+            top += [bx(f" {A.YEL}{line}{A.RST}") for line in wrap("! " + xst.preflight_warning)]
+        label = _clean(xst.phase_label)
+        top += [bx(f" {A.BOLD if xst.finished else A.DIM}{label}{A.RST}"), sep]
 
-        out.append(f"{A.CYN}╔{'═' * W}╗{A.RST}")
-        elapsed = _fmt_elapsed(time.monotonic() - xst.start_time) if xst.start_time else "0s"
-        _pipeline = getattr(xst, 'pipeline_mode', False)
-        title = f" {A.BOLD}{A.WHT}Xray Pipeline Test{A.RST}" if _pipeline else f" {A.BOLD}{A.WHT}Xray Proxy Test{A.RST}"
-        right = f"{A.DIM}{elapsed}  |  ^C stop{A.RST}"
-        bx(title + " " * max(1, W - _vl(title) - _vl(right)) + right)
-        out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-
-        src = xst.source_uri[:60] + "..." if len(xst.source_uri) > 60 else xst.source_uri
-        bx(f" {A.DIM}Config:{A.RST} {src}")
-        bx(f" {A.DIM}Variations:{A.RST} {len(xst.variations)}  "
-           f"{A.GRN}{xst.alive_count} alive{A.RST}  "
-           f"{A.RED}{xst.dead_count} dead{A.RST}")
-        out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-
-        bw = max(1, min(24, W - 50))
-        _is_pipeline = getattr(xst, 'pipeline_mode', False)
-
-        if _is_pipeline:
-            # 3-stage pipeline display
-            stage_stats = {
-                "ip_scan": f"{len(xst.live_ips)} CF confirmed" if xst.live_ips else "",
-                "base_test": (f"{len(xst.working_ips)} working" if xst.working_ips
-                              else f"0 working" if xst.pipeline_stages[1]["status"] in ("done", "interrupted")
-                              else ""),
-                "expansion": (f"{xst.quick_passed} alive" if xst.quick_passed
-                              else f"{xst.alive_count} alive" if xst.alive_count
-                              else f"0 alive" if xst.pipeline_stages[2]["status"] in ("done", "interrupted")
-                              else ""),
-            }
-            for i, stage in enumerate(xst.pipeline_stages):
-                st = stage["status"]
-                label = f"{stage['label']:<18}"
-                stat = stage_stats.get(stage["name"], "")
-                if st == "done":
-                    stat_color = A.RED if stat.startswith("0 ") else A.GRN
-                    bx(f" {A.GRN}v{A.RST} {label} {stat_color}{stat}{A.RST}")
-                elif st == "active":
-                    pct = xst.done_count * 100 // max(1, xst.total) if xst.total > 0 else 0
-                    bx(f" {A.GRN}>{A.RST} {A.BOLD}{label}{A.RST}"
-                       f"[{self._bar(xst.done_count, xst.total, bw)}] "
-                       f"{xst.done_count}/{xst.total}  {pct}%")
-                elif st == "interrupted":
-                    bx(f" {A.YEL}!{A.RST} {label} {A.YEL}interrupted{A.RST}")
-                else:
-                    bx(f" {A.DIM}o {label} waiting...{A.RST}")
-            # Show pre-flight warning if present
-            _pf_warn = getattr(xst, 'preflight_warning', '')
-            if _pf_warn:
-                _pf_text = _pf_warn[:W - 6] if len(_pf_warn) > W - 6 else _pf_warn
-                bx(f" {A.YEL}! {_pf_text}{A.RST}")
-        elif xst.finished and xst.interrupted:
-            if xst.phase == "quick_filter":
-                bx(f" {A.YEL}!{A.RST} Quick Filter   {A.YEL}interrupted ({xst.alive_count} passed){A.RST}")
-            elif xst.phase == "speed_test":
-                qp = xst.quick_passed or xst.alive_count
-                bx(f" {A.GRN}v{A.RST} Quick Filter   {A.GRN}{qp} passed{A.RST}")
-                bx(f" {A.YEL}!{A.RST} Speed Test     {A.YEL}interrupted{A.RST}")
-            else:
-                bx(f" {A.YEL}!{A.RST} Quick Filter   {A.YEL}interrupted before starting{A.RST}")
-        elif xst.finished:
-            qp = xst.quick_passed or xst.alive_count
-            bx(f" {A.GRN}v{A.RST} Quick Filter   {A.GRN}{qp} passed{A.RST}")
-            if xst.phase == "speed_test":
-                bx(f" {A.GRN}v{A.RST} Speed Test     {A.GRN}done{A.RST}")
-        elif xst.phase == "quick_filter":
-            pct = xst.done_count * 100 // max(1, xst.total)
-            bx(f" {A.GRN}>{A.RST} {A.BOLD}Quick Filter{A.RST}   [{self._bar(xst.done_count, xst.total, bw)}] "
-               f"{xst.done_count}/{xst.total}  {pct}%")
-        elif xst.phase == "speed_test":
-            qp = xst.quick_passed or xst.alive_count
-            bx(f" {A.GRN}v{A.RST} Quick Filter   {A.GRN}{qp} passed{A.RST}")
-            pct = xst.done_count * 100 // max(1, xst.total)
-            bx(f" {A.GRN}>{A.RST} {A.BOLD}Speed Test{A.RST}     [{self._bar(xst.done_count, xst.total, bw)}] "
-               f"{xst.done_count}/{xst.total}  {pct}%")
-        else:
-            bx(f" {A.DIM}o Quick Filter   starting...{A.RST}")
-
-        out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-
-        # Check if we're testing multiple IPs (tag format: ip|sni|frag)
-        _multi_ip = any(v.tag.count("|") >= 2 for v in xst.variations[:3])
-        if _multi_ip:
-            hdr = (f" {A.BOLD}{'#':>3}  {'IP':<18} {'SNI':<20} {'Frag':>8}  "
-                   f"{'Conn':>6}  {'TTFB':>6}  {'Score':>5}{A.RST}")
-            bx(hdr)
-            bx(f" {A.DIM}{'─'*3}  {'─'*18} {'─'*20} {'─'*8}  {'─'*6}  {'─'*6}  {'─'*5}{A.RST}")
-        else:
-            hdr = (f" {A.BOLD}{'#':>3}  {'SNI':<26} {'Fragment':>10}  "
-                   f"{'Conn':>6}  {'TTFB':>6}  {'Score':>5}{A.RST}")
-            bx(hdr)
-            bx(f" {A.DIM}{'─'*3}  {'─'*26} {'─'*10}  {'─'*6}  {'─'*6}  {'─'*5}{A.RST}")
-
-        sorted_vars = sorted(
-            xst.variations,
-            key=lambda v: (
-                -v.score if self.sort == "score"
-                else (v.connect_ms if v.connect_ms > 0 else 9999)
-            ),
-        )
-
-        vis = max(3, rows - 18)
-        page = sorted_vars[self.offset:self.offset + vis]
-
-        for rank, v in enumerate(page, self.offset + 1):
-            frag_s = "none" if v.fragment is None else v.fragment.get("length", "?")
-            # Extract IP from tag if multi-IP mode
-            if _multi_ip:
-                _parts = v.tag.split("|", 2)
-                _raw_ip = _parts[0] if len(_parts) >= 3 else ""
-                _ip_s = (_raw_ip[:16] + "..") if len(_raw_ip) > 18 else _raw_ip[:18]
-                sni_short = v.sni[:20]
-                _name_col = f"{_ip_s:<18} {sni_short:<20} {frag_s:>8}"
-            else:
-                sni_short = v.sni[:26]
-                _name_col = f"{sni_short:<26} {frag_s:>10}"
-            if not v.alive and v.error:
-                _err_s = v.error[:31] if v.error else "dead"
-                _pad = max(0, 31 - len(_err_s))
-                row = (f" {A.DIM}{rank:>3}  {_name_col}  "
-                       f"{A.RED}{_err_s}{A.RST}{A.DIM}{' '*_pad}{A.RST}")
-            elif not v.alive and not v.error and v.connect_ms <= 0 and v.score <= 0:
-                row = (f" {A.DIM}{rank:>3}  {_name_col}  "
-                       f"{'--':>6}  {'--':>6}  {'--':>5}{A.RST}")
-            else:
-                conn_s = f"{v.connect_ms:6.0f}" if v.connect_ms > 0 else f"{'--':>6}"
-                ttfb_s = f"{v.ttfb_ms:6.0f}" if v.ttfb_ms > 0 else f"{'--':>6}"
-                if v.score >= 70:
-                    sc_s = f"{A.GRN}{v.score:5.1f}{A.RST}"
-                elif v.score >= 40:
-                    sc_s = f"{A.YEL}{v.score:5.1f}{A.RST}"
-                elif v.score > 0:
-                    sc_s = f"{v.score:5.1f}"
-                else:
-                    sc_s = f"{'--':>5}"
-                row = (f" {rank:>3}  {_name_col}  "
-                       f"{conn_s}  {ttfb_s}  {sc_s}")
-            bx(row)
-
-        for _ in range(vis - len(page)):
-            bx("")
-
-        out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
+        bottom = [sep]
         if xst.finished:
-            if W >= 100:
-                footer = (f" {A.CYN}[S]{A.RST} Sort  {A.CYN}[E]{A.RST} Export  "
-                          f"{A.CYN}[C]{A.RST} View URI  "
-                          f"{A.CYN}[J/K]{A.RST} Scroll  {A.CYN}[N/P]{A.RST} Page  "
-                          f"{A.CYN}[B]{A.RST} Back  {A.CYN}[Q]{A.RST} Quit")
-                bx(footer)
-            else:
-                bx(f" {A.CYN}[S]{A.RST}ort {A.CYN}[E]{A.RST}xp {A.CYN}[C]{A.RST}URI {A.CYN}[B]{A.RST}ack {A.CYN}[Q]{A.RST}uit")
-                bx(f" {A.CYN}[J/K]{A.RST} Scroll  {A.CYN}[N/P]{A.RST} Page")
-            if xst.export_error:
-                bx(f" {A.RED}{xst.export_error}{A.RST}")
+            keys = [("S", f"Sort: {self.sort}"), ("E", "Export"), ("C", "View URIs"),
+                    ("J/K", "Scroll"), ("N/P", "Page"), ("Esc", "Back"), ("Q", "Quit")]
+            if W < 90:
+                keys = [("S", "ort"), ("E", "xport"), ("C", " URIs"), ("J/K", " Scroll"),
+                        ("N/P", " Page"), ("Esc", " Back"), ("Q", "uit")]
+            if W < 74:
+                keys = keys[:3] + keys[5:]
+            gap = " " if W >= 90 else ""
+            bottom.append(bx(" " + "  ".join(f"{A.CYN}[{k}]{A.RST}{gap}{t}" for k, t in keys)))
+            if xst.message:
+                bottom += [bx(f" {line}") for line in wrap(xst.message)]
         else:
-            bx(f" {A.DIM}{xst.phase_label}  |  Press Ctrl+C to stop{A.RST}")
-        out.append(f"{A.CYN}╚{'═' * W}╝{A.RST}")
+            bottom.append(bx(f" {A.DIM}Press Ctrl+C to stop and keep the results so far{A.RST}"))
+        bottom.append(f"{A.CYN}╚{'═' * W}╝{A.RST}")
 
-        _w(A.CLR + A.HIDE)
-        _w("\n".join(out) + "\n")
-        _fl()
+        checks = [(n, a) for n, a, on in (("UDP", "udp_ok", xst.check_udp),
+                                          ("Open", "censorship_ok", xst.check_censorship)) if on]
+        items = self._rows()
+        # The SNI column takes what is left, gives some of it to long IPv6 addresses,
+        # and goes away on a narrow screen.
+        sni_w = W - 68 - 6 * len(checks)
+        longest = max((v.tag.find("|") for v in items), default=0)
+        ip_w = 21 + max(0, min(longest - 21, sni_w - 6))
+        sni_w -= ip_w - 21
+        narrow = W < 65 + 6 * len(checks)  # then there is no room for the TTFB
+        if narrow:
+            ip_w = max(14, W - 38 - 6 * len(checks))
+
+        def ms(connect: str, ttfb: str) -> str:
+            return f"{connect:>5} " + ("" if narrow else f"{ttfb:>5} ")
+
+        def left_part(rank, ip: str, sni: str, variant: str) -> str:
+            sni_col = f"{_fit(sni, sni_w)}  " if sni_w >= 4 else ""
+            return f" {rank:>4}  {_fit(ip, ip_w)}  {sni_col}{_fit(variant, 10)}  "
+
+        head = (left_part("#", "IP", "SNI", "Variant") +
+                ms("Conn", "TTFB") + f"{'MB/s':>5} {'Score':>5}" + "".join(f"  {n:>4}" for n, _ in checks))
+        top.append(bx(f"{A.BOLD}{head}{A.RST}"))
+
+        self.page = max(1, rows - len(top) - len(bottom))
+        self.offset = max(0, min(self.offset, len(items) - self.page))
+        body = []
+        for rank, v in enumerate(items[self.offset:self.offset + self.page], self.offset + 1):
+            parts = v.tag.split("|")
+            variant = parts[-1] if v.fragment is None or len(parts) < 4 else f"{parts[2]} {parts[3]}"
+            left = left_part(rank, parts[0], _clean(v.sni), variant)
+            if not v.alive:
+                body.append(bx(f"{A.DIM}{left}{A.RST}{A.RED}{_clean(v.error)}{A.RST}"))
+                continue
+            color = A.GRN if v.score >= 70 else A.YEL if v.score >= 40 else ""
+            speed = f"{v.speed_mbps:.2f}" if v.speed_mbps > 0 else "-"
+            marks = "".join("  " + {None: "   -", True: f"{A.GRN} yes{A.RST}", False: f"{A.RED}  no{A.RST}"}[getattr(v, a)]
+                            for _, a in checks)
+            body.append(bx(f"{left}{ms(f'{v.connect_ms:.0f}', f'{v.ttfb_ms:.0f}')}{speed:>5} "
+                           f"{color}{v.score:5.1f}{A.RST}{marks}"))
+        body += [bx("")] * (self.page - len(body))
+
+        _draw_frame(top + body + bottom, clear=self.size != (cols, rows))
+        self.size = (cols, rows)
 
     def handle(self, key: str) -> Optional[str]:
-        sorts = ["score", "latency"]
+        move = {"j": 1, "down": 1, "k": -1, "up": -1, "n": self.page, "pagedown": self.page,
+                "p": -self.page, "pageup": -self.page, "home": -10**9, "end": 10**9}
         if key == "s":
-            idx = sorts.index(self.sort) if self.sort in sorts else 0
-            self.sort = sorts[(idx + 1) % len(sorts)]
+            self.sort = "latency" if self.sort == "score" else "score"
             self.offset = 0
-        elif key in ("j", "down"):
-            _, rows = term_size()
-            vis = max(3, rows - 18)
-            self.offset = min(self.offset + 1, max(0, len(self.xst.variations) - vis))
-        elif key in ("k", "up"):
-            self.offset = max(0, self.offset - 1)
-        elif key in ("n",):
-            _, rows = term_size()
-            vis = max(3, rows - 18)
-            self.offset = min(self.offset + vis, max(0, len(self.xst.variations) - vis))
-        elif key in ("p",):
-            _, rows = term_size()
-            vis = max(3, rows - 18)
-            self.offset = max(0, self.offset - vis)
-        elif key == "e" and self.xst.finished:
+        elif key in move:
+            self.offset += move[key]  # draw() keeps it in range
+        elif key == "e":
             return "export"
-        elif key == "c" and self.xst.finished:
+        elif key == "c":
             return "view_uri"
-        elif key == "b":
+        elif key in ("b", "esc"):
             return "back"
         elif key in ("q", "ctrl-c"):
             return "quit"
         return None
 
 
-def xray_save_results(xst: XrayTestState, top: int = 10) -> Tuple[str, str]:
-    """Save xray test results: CSV + top VLESS/VMess URIs. Returns (csv_path, uris_path)."""
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-    ts = time.strftime("%Y%m%d_%H%M%S")
+def xray_save_results(
+    xst: XrayTestState, top: int = 10, csv_path: str = "", uri_path: str = "",
+) -> Tuple[str, str]:
+    """Save the working variations: all as CSV, the best endpoints as URIs (top 0 = all).
 
-    sorted_vars = sorted(
-        [v for v in xst.variations if v.alive],
-        key=lambda v: v.score, reverse=True,
-    )
+    A URI cannot carry fragments. An endpoint that needs them also gets a complete
+    client JSON beside the URI file. Returns (csv_path, uri_path), ("", "") without
+    writing if nothing works."""
+    best = _best_variations(xst, top)
+    if not best:
+        return "", ""
+    stem = f"xray_{xst.stamp}"
+    client_stem = os.path.splitext(uri_path)[0] if uri_path else os.path.join(RESULTS_DIR, stem)
+    csv_path = csv_path or _results_path(f"{stem}_results.csv")
+    uri_path = uri_path or _results_path(f"{stem}_top{top}.txt" if top > 0 else f"{stem}_all.txt")
 
-    csv_path = _results_path(f"xray_{ts}_results.csv")
+    def yes_no(value: Optional[bool]) -> str:
+        return "" if value is None else "yes" if value else "no"
+
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["Rank", "Tag", "SNI", "Fragment", "Connect_ms", "TTFB_ms",
-                     "Speed_MBps", "Score", "Error", "URI"])
-        for rank, v in enumerate(sorted_vars, 1):
-            frag_s = json.dumps(v.fragment) if v.fragment else ""
+        w.writerow(["Rank", "Tag", "SNI", "Fragment", "Connect_ms", "TTFB_ms", "Speed_MBps",
+                    "Score", "UDP", "Censored_site", "URI"])
+        alive = sorted((v for v in xst.variations if v.alive), key=lambda v: -v.score)
+        for rank, v in enumerate(alive, 1):
             w.writerow([
-                rank, v.tag, v.sni, frag_s,
-                f"{v.connect_ms:.0f}" if v.connect_ms > 0 else "",
-                f"{v.ttfb_ms:.0f}" if v.ttfb_ms > 0 else "",
+                rank, v.tag, v.sni, json.dumps(v.fragment) if v.fragment else "",
+                f"{v.connect_ms:.0f}", f"{v.ttfb_ms:.0f}",
                 f"{v.speed_mbps:.3f}" if v.speed_mbps > 0 else "",
-                f"{v.score:.1f}", v.error, v.result_uri,
+                f"{v.score:.1f}", yes_no(v.udp_ok), yes_no(v.censorship_ok), v.result_uri,
             ])
 
-    uri_path = _results_path(f"xray_{ts}_top{top}.txt")
     with open(uri_path, "w", encoding="utf-8") as f:
-        count = 0
-        for v in sorted_vars:
-            if count >= top:
-                break
-            if v.result_uri:
-                f.write(v.result_uri + "\n")
-                count += 1
-
+        for i, v in enumerate(best, 1):
+            if v.fragment:
+                json_path = f"{client_stem}_client{i}.json"
+                with open(json_path, "w", encoding="utf-8") as jf:
+                    json.dump(_xray_client_config(v.config_json, xst.xray_bin, 10808), jf, indent=2)
+                f.write(f"# The next one only works with TLS fragments {json.dumps(v.fragment)}\n"
+                        f"# Set them in your client, or run: xray run -c {json_path}\n")
+            f.write(v.result_uri + "\n")
     return csv_path, uri_path
+
+
+async def _run_pipeline(xst: XrayTestState, pcfg: PipelineConfig, xray_bin: str, show, every: float,
+                        csv_path: str = "", uri_path: str = ""):
+    """Run the pipeline, call show() every few seconds and save the results.
+    Ctrl+C, SIGTERM and SIGHUP end it early and keep the results so far."""
+    xst.source_uri = pcfg.uri
+    xst.xray_bin = xray_bin
+    task = asyncio.ensure_future(xray_pipeline_test(xst, pcfg))
+    loop = asyncio.get_running_loop()
+
+    def stop(signum, _frame):
+        xst.exit_code = 130 if signum == signal.SIGINT else 143
+        loop.call_soon_threadsafe(task.cancel)
+
+    old = _signals_on(stop)
+    try:
+        while not task.done():
+            try:
+                show()
+            except OSError:  # the terminal or the pipe is gone
+                task.cancel()
+            await asyncio.wait([task], timeout=every)
+        if not task.cancelled():
+            task.result()
+        # Before the old handlers are back: a second Ctrl+C must not stop the saving
+        saved = _save_and_describe(xst, xst.keep, csv_path, uri_path)
+        xst.message = " | ".join(filter(None, [xst.message, saved]))
+    finally:
+        task.cancel()
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
 
 
 async def _run_pipeline_core(
     xst: "XrayTestState", pcfg: "PipelineConfig", xray_bin: str,
 ) -> "XrayDashboard":
     """Run pipeline test with dashboard. Returns the dashboard for post-test use."""
-    xst.source_uri = pcfg.uri
-    xst.xray_bin = xray_bin
-
     xdash = XrayDashboard(xst)
-
-    async def _pipeline_refresh():
-        while not xst.finished:
-            try:
-                xdash.draw()
-            except (OSError, ValueError):
-                pass
-            await asyncio.sleep(0.3)
-
-    _w(A.CLR + A.HOME + A.HIDE)
-    refresh_task = asyncio.create_task(_pipeline_refresh())
-    pipeline_task = asyncio.ensure_future(xray_pipeline_test(xst, pcfg))
-
-    old_sigint = signal.getsignal(signal.SIGINT)
-    _loop_pl = asyncio.get_running_loop()
-
-    def _sig(sig, frame):
-        xst.interrupted = True
-        xst.finished = True
-        _loop_pl.call_soon_threadsafe(pipeline_task.cancel)
-    signal.signal(signal.SIGINT, _sig)
-
-    try:
-        await pipeline_task
-    except (asyncio.CancelledError, KeyboardInterrupt):
-        xst.interrupted = True
-        xst.finished = True
-        _xray_calc_scores(xst)
-    except Exception as e:
-        _dbg(f"pipeline exception: {e}")
-        xst.interrupted = True
-        xst.finished = True
-        _xray_calc_scores(xst)
-    finally:
-        signal.signal(signal.SIGINT, old_sigint)
-
-    refresh_task.cancel()
-    try:
-        await refresh_task
-    except asyncio.CancelledError:
-        pass
-
+    with _quiet_input():
+        await _run_pipeline(xst, pcfg, xray_bin, xdash.draw, 0.3)
+    _flush_stdin()
     return xdash
+
+
+def _save_and_describe(xst: XrayTestState, top: int, csv_path: str = "", uri_path: str = "") -> str:
+    """Save the results; returns the message for the user."""
+    try:
+        csv_path, uri_path = xray_save_results(xst, top, csv_path, uri_path)
+    except OSError as e:
+        return f"Could not save the results: {e}"
+    xst.saved = bool(uri_path)
+    return f"Saved: {uri_path} and {csv_path}" if uri_path else "Nothing was saved"
+
+
+def _pipeline_notify(xst: XrayTestState, url: str) -> str:
+    """Send the webhook; returns a message, '' without a URL."""
+    if not url:
+        return ""
+    ok, msg = send_webhook_alert(url, xst)
+    return "Webhook alert sent" if ok else f"Webhook alert failed: {msg}"
+
+
+def _view_pipeline_uris(xst: XrayTestState):
+    """List the best endpoints and show the full URI of a chosen one."""
+    best = _best_variations(xst)
+    error = ""
+    while True:
+        cols, rows = term_size()
+        shown = best[:max(1, min(10, rows - 9))]
+        lines = [f" {A.BOLD}Best endpoints{A.RST} {A.DIM}(1-{len(best)}){A.RST}", ""]
+        for i, v in enumerate(shown, 1):
+            frag = f"  needs fragments {v.fragment['length']}" if v.fragment else ""
+            lines.append(f"  {A.CYN}{i:>3}{A.RST}  {_endpoint(v.address, v.port):<21} {_clean(v.sni)}  "
+                         f"score {v.score:.1f}{A.YEL}{frag}{A.RST}")
+        if len(best) > len(shown):
+            lines.append(f"  {A.DIM}... and {len(best) - len(shown)} more{A.RST}")
+        lines += ["", f" {A.RED}{error}{A.RST}" if error else ""]
+        _draw_frame([_clip(line, cols) for line in lines], clear=True)
+        _w(f"{A.SHOW} Number to see the full URI, Enter to go back: ")
+        _fl()
+        _restore_console_input()
+        try:
+            choice = _ask()
+        except (EOFError, KeyboardInterrupt, OSError):
+            return
+        if not choice or choice == "\x1b":
+            return
+        if not (choice.isascii() and choice.isdigit() and 1 <= int(choice[:9]) <= len(best)):
+            error = f"Enter a number from 1 to {len(best)}"
+            continue
+        error = ""
+        v = best[int(choice) - 1]
+        _w(f"\n {A.GRN}{_clean(v.result_uri)}{A.RST}\n")
+        if v.fragment:
+            _w(f"\n {A.YEL}This one only works with these TLS fragments:{A.RST} {json.dumps(v.fragment)}\n"
+               f" {A.DIM}A URI cannot carry them. Export writes a complete client JSON too.{A.RST}\n")
+        _pause()
 
 
 async def _post_pipeline_results(
     xst: "XrayTestState", xdash: "XrayDashboard", args,
-) -> None:
-    """Post-test results: auto-export, interactive loop (export, view)."""
-    top_n = getattr(args, "xray_keep", 10)
-    csv_p = uri_p = ""
-
-    # Auto-export alive results
-    if any(v.alive for v in xst.variations):
-        try:
-            csv_p, uri_p = xray_save_results(xst, top=top_n)
-        except Exception as e:
-            csv_p = uri_p = ""
-            xst.export_error = f"Export failed: {e}"
-
-    # Show final dashboard
+) -> str:
+    """Show the results. Returns "quit" if the user pressed Q, else ""."""
+    if xst.exit_code == 143:
+        sys.exit(143)
+    notify = getattr(args, "notify", "")
+    if not _is_tty():
+        print("\n".join(filter(None, [xst.phase_label, xst.message, _pipeline_notify(xst, notify)])))
+        return ""
     xdash.draw()
-    if getattr(args, "notify", ""):
-        send_webhook_alert(args.notify, xst)
-
-    # -- Post-scan interactive loop --
+    if notify:
+        xst.message += f" | {_pipeline_notify(xst, notify)}"
+        xdash.draw()
     try:
         while True:
-            key = _read_key_nb(0.1)
+            key = _read_key_nb(0.2)
             if key is None:
+                if term_size() != xdash.size:
+                    xdash.draw()
                 continue
             act = xdash.handle(key)
             if act in ("quit", "back"):
-                break
-            elif act == "export":
-                try:
-                    csv_p, uri_p = xray_save_results(xst, top=top_n)
-                    _n_alive = sum(1 for v in xst.variations if v.alive)
-                    xst.export_error = f"Exported {_n_alive} configs -> {uri_p}"
-                except Exception as e:
-                    xst.export_error = f"Export failed: {e}"
+                return "quit" if act == "quit" else ""
+            if act == "export":
+                xst.message = _save_and_describe(xst, xst.keep)
             elif act == "view_uri":
-                alive = sorted(
-                    [v for v in xst.variations if v.alive],
-                    key=lambda v: v.score, reverse=True,
-                )
-                if alive and alive[0].result_uri:
-                    while True:
-                        _w(A.CLR + A.HOME + A.SHOW)
-                        _w(f"\n {A.BOLD}Top configs ({len(alive)} alive):{A.RST}\n\n")
-                        for _vi, _vv in enumerate(alive[:10], 1):
-                            _vc = A.GRN if _vi == 1 else A.CYN
-                            _conn_s = f"conn={_vv.connect_ms:.0f}ms" if _vv.connect_ms > 0 else ""
-                            _w(f"  {A.BOLD}#{_vi:<3}{A.RST} "
-                               f"{_vc}{_vv.sni:<28}{A.RST} "
-                               f"score={_vv.score:<6.1f} "
-                               f"{_conn_s}\n")
-                        if len(alive) > 10:
-                            _w(f"  {A.DIM}... +{len(alive) - 10} more{A.RST}\n")
-                        _w(f"\n")
-                        if csv_p:
-                            _w(f" {A.DIM}Full results: {csv_p}{A.RST}\n")
-                        if uri_p:
-                            _w(f" {A.DIM}Top URIs:     {uri_p}{A.RST}\n")
-                        _w(f"\n {A.YEL}Enter #{A.RST} to view full URI"
-                           f" {A.DIM}(or press Enter to go back):{A.RST} ")
-                        _fl()
-                        try:
-                            _choice = input().strip()
-                        except (EOFError, KeyboardInterrupt, OSError):
-                            _choice = ""
-                        if not _choice:
-                            break
-                        try:
-                            _idx = int(_choice.lstrip("#")) - 1
-                            if 0 <= _idx < len(alive) and alive[_idx].result_uri:
-                                _conn_s2 = f"conn={alive[_idx].connect_ms:.0f}ms" if alive[_idx].connect_ms > 0 else ""
-                                _w(f"\n {A.BOLD}#{_idx + 1} "
-                                   f"(score={alive[_idx].score:.1f}"
-                                   f"{', ' + _conn_s2 if _conn_s2 else ''}):"
-                                   f"{A.RST}\n\n")
-                                _w(f" {A.GRN}{alive[_idx].result_uri}{A.RST}\n")
-                            else:
-                                _w(f"\n {A.RED}No config #{_choice} "
-                                   f"(1-{len(alive)} available){A.RST}\n")
-                        except ValueError:
-                            _w(f"\n {A.RED}Enter a number 1-{len(alive)}{A.RST}\n")
-                        _w(f"\n {A.DIM}Press any key to continue...{A.RST}\n")
-                        _fl()
-                        _read_key_blocking()
-                    _w(A.HIDE)
+                if xst.alive_count:
+                    _view_pipeline_uris(xst)
+                    xdash.size = (0, 0)
                 else:
-                    xst.export_error = "No alive configs to view"
+                    xst.message = "Nothing works, so there is no URI to show"
             xdash.draw()
     except (KeyboardInterrupt, EOFError, OSError):
-        pass
-    _w(A.SHOW)
+        return "quit"
+    finally:
+        _w(A.SHOW)
+        _fl()
 
 
-def tui_pipeline_input(configless: bool = False) -> Optional[PipelineConfig]:
-    """Unified input wizard for the progressive xray pipeline.
+def _pipeline_from_uri(uri: str, frag_preset: str = "all") -> Tuple[Optional[PipelineConfig], str]:
+    """Check a config for the pipeline. Returns (settings, "") or (None, what is wrong)."""
+    try:
+        parsed = _parse_uri(uri)
+    except ValueError as e:
+        return None, f"This link cannot be used: {e}"
+    net, sec, addr = parsed["type"], parsed["security"], parsed["address"]
+    if net in ("h2", "http", "quic"):
+        return None, f"Xray has removed the {net} transport. Use xhttp on your server and in the link."
+    if sec not in ("tls", "reality", "none"):
+        return None, f"Unknown security '{sec}' in the link"
+    if sec != "reality" and not (_resolve_is_cf(addr) or not _is_ip(addr) and any(
+            map(_is_cf_address, resolve_doh(addr)))):  # local DNS may be poisoned
+        return None, (f"{addr} is not a Cloudflare address{'' if _is_ip(addr) else ' or cannot be resolved'}. The pipeline swaps Cloudflare IPs, "
+                      "so your server must be behind the Cloudflare CDN (REALITY works without).")
+    return PipelineConfig(uri=uri.strip(), parsed=parsed, frag_preset=frag_preset), ""
 
-    Config mode: paste URI -> pick SNIs/frags/transports
-    Returns PipelineConfig or None (cancelled).
-    """
-    _w(A.SHOW)
 
-    # -- Config mode --
-    _w(f"\n {A.BOLD}{A.CYN}Xray Pipeline Test{A.RST}\n")
-    _w(f" {A.YEL}For:{A.RST} You have a working config {A.WHT}behind Cloudflare{A.RST} and want to find the fastest IPs and fragment settings.\n")
-    _w(f" {A.DIM}Smart: probe IPs -> validate config -> expand (IPs x fragments){A.RST}\n\n")
+def _wizard_draw(title: str, body: List[str]):
+    cols, _ = term_size()
+    lines = draw_menu_header(cols)
+    for text in (f" {A.BOLD}{title}{A.RST}", "", *body, ""):
+        lines.append(draw_box_line(_clip(text, cols - 2), cols))
+    lines.append(draw_box_bottom(cols))
+    _draw_frame(lines, clear=True)
 
-    # Step 1: URI
+
+def _wizard_choice(title: str, options: List[str], default: int = 1, notes: Tuple[str, ...] = ()) -> int:
+    """Pick one of the options with a key. Returns 1..n, 0 for Esc (back), -1 for Ctrl+C."""
+    body = [*notes, *([""] if notes else [])]
+    for i, text in enumerate(options, 1):
+        body.append(f"  {A.CYN}{i}{A.RST}  {text}" + (f" {A.GRN}(recommended){A.RST}" if i == default else ""))
+    _wizard_draw(title, [*body, "", f" {A.DIM}[1-{len(options)}] Select   [Enter] Recommended   [Esc] Back{A.RST}"])
+    while True:
+        key = _read_key_blocking()
+        if key == "enter":
+            return default
+        if key in ("esc", "ctrl-c", "b", "q"):
+            return -1 if key in ("ctrl-c", "q") else 0
+        if len(key) == 1 and key in "123456789"[:len(options)]:
+            return int(key)
+
+
+def _wizard_text(title: str, notes: List[str], error: str = "") -> Optional[str]:
+    """Ask for a line of text. '' = back, None = cancelled with Ctrl+C."""
+    cols, _ = term_size()
+    if error:
+        notes = [*notes, "", *(f" {A.RED}{part}{A.RST}" for part in textwrap.wrap(_clean(error), cols - 4))]
+    _wizard_draw(title, [*notes, "", f" {A.DIM}[Enter] on an empty line goes back{A.RST}"])
+    _w(f"{A.SHOW} > ")
+    _fl()
     _restore_console_input()
-    _w(f" {A.BOLD}Step 1:{A.RST} {A.CYN}Paste your VLESS/VMess config URI:{A.RST}\n")
-    _w(f" {A.DIM}(must be behind Cloudflare -- CDN, Tunnel, or Workers){A.RST}\n ")
-    _fl()
     try:
-        uri = input().strip()
+        text = _ask()
     except (EOFError, KeyboardInterrupt, OSError):
         return None
-    parsed = parse_vless_full(uri) or parse_vmess_full(uri)
-    if not parsed:
-        _w(f" {A.RED}Invalid VLESS/VMess URI.{A.RST}\n"); _fl()
-        time.sleep(1.5); return None
+    _flush_stdin()  # the rest of a paste with several lines
+    return "" if text == "\x1b" else text
 
-    _proto = parsed.get("protocol", "vless")
-    _net = parsed.get("type") or parsed.get("net") or "tcp"
-    _sec = parsed.get("security") or "none"
-    _addr = parsed.get("address", "?")
-    _port = parsed.get("port", "?")
-    _is_reality = _sec == "reality"
-    _no_tls = _sec in ("none", "")
-    _is_cf = _is_cf_address(_addr)
-    # For domain addresses (CDN fronting like chatgpt.com), resolve DNS
-    if not _is_cf and not _is_reality and not _no_tls:
-        _is_cf = _resolve_is_cf(_addr)
 
-    _mode_label = "Cloudflare" if _is_cf else ("REALITY" if _is_reality else "Direct")
-    _w(f" {A.GRN}OK{A.RST} {_proto}/{_net}/{_sec} @ {_addr}:{_port}"
-       f" {A.DIM}({_mode_label}){A.RST}\n")
-    _fl()
+def _wizard_fragments(pcfg: PipelineConfig, step: str) -> int:
+    presets = ["all", "none", "light", "medium", "heavy"]
+    pick = _wizard_choice(f"{step}: TLS fragments", [
+        "All: no fragments and three sizes", "No fragments", "Light", "Medium", "Heavy",
+    ], notes=(f" {A.DIM}Splitting the TLS hello can get past filters that look at the SNI.{A.RST}",))
+    if pick > 0:
+        pcfg.frag_preset = presets[pick - 1]
+    return pick
 
-    # Block non-CF, non-REALITY configs -- they can't benefit from the pipeline
-    if not _is_cf and not _is_reality:
-        _w(f"\n {A.RED}{'─' * 50}{A.RST}\n")
-        _w(f" {A.BOLD}{A.RED}Server is not behind Cloudflare{A.RST}\n")
-        _w(f" {A.RED}{'─' * 50}{A.RST}\n\n")
-        _w(f" {A.DIM}The pipeline scanner works by rotating Cloudflare IPs, SNIs,{A.RST}\n")
-        _w(f" {A.DIM}and fragment settings. This only works when your server is{A.RST}\n")
-        _w(f" {A.DIM}behind the Cloudflare CDN.{A.RST}\n\n")
-        _w(f" {A.DIM}Press any key to go back...{A.RST}\n")
-        _fl()
-        _read_key_blocking()
-        return None
 
-    # REALITY: skip SNI/frag/transport config -- only test original IP
-    if _is_reality:
-        _w(f"\n {A.DIM}REALITY config -- testing with original SNI, no fragments.{A.RST}\n")
-        _w(f" {A.DIM}Pipeline will validate connectivity on the original server.{A.RST}\n")
-        _fl()
-        return PipelineConfig(
-            uri=uri, parsed=parsed,
-            sni_pool=[], frag_preset="none",
-            transport_variants=[],
-        )
+def _wizard_ips(pcfg: PipelineConfig, step: str) -> int:
+    clean_path = os.path.join(RESULTS_DIR, "clean_ips.txt")
+    clean = expand_custom_ips(clean_path)[0] if os.path.isfile(clean_path) else []
+    note = ""
+    while True:
+        pick = _wizard_choice(f"{step}: IP addresses to test", [
+            f"Random Cloudflare IPs ({len(CF_TEST_IPS)}, one per /24)",
+            f"Results of the Clean IP Finder ({len(clean)} IPs)" if clean
+            else f"{A.DIM}Results of the Clean IP Finder (none yet){A.RST}",
+            "Load a file", "Type IPs or networks",
+        ], notes=(f" {A.RED}{note}{A.RST}",) if note else ())
+        note = ""
+        if pick <= 0:
+            return pick
+        if pick == 1:
+            pcfg.custom_ips = []
+            return pick
+        if pick == 2:
+            if clean:
+                pcfg.custom_ips = clean
+                return pick
+            note = "Run the Clean IP Finder from the main menu first."
+            continue
+        text = _wizard_text(f"{step}: " + ("Path of the file" if pick == 3 else "IPs and networks"), [
+            f" {A.DIM}One or more per line, for example results/clean_ips.txt{A.RST}" if pick == 3
+            else f" {A.DIM}For example: 104.16.0.0/24, 172.67.1.1{A.RST}"])
+        if text is None:
+            return -1
+        if not text:
+            continue
+        if pick == 3 and not os.path.isfile(os.path.expanduser(text.strip("'\""))):
+            note = f"There is no file {_clean(text)}"
+            continue
+        ips, note = expand_custom_ips(text)
+        if not ips:
+            note = "No usable IPs. " + note
+            continue
+        pcfg.custom_ips = ips
+        if note:
+            pick = _wizard_choice(f"{step}: {len(ips)} IPs loaded", ["Continue"], notes=(f" {A.YEL}{note}{A.RST}",))
+            if pick == 0:
+                note = ""
+                continue
+        return pick
 
-    # No SNI rotation -- CF zone matching means only the original Host SNI works.
-    sni_pool = []
 
-    # Step 2: Fragment preset
-    _w(f"\n {A.BOLD}Step 2:{A.RST} {A.CYN}Fragment settings (DPI bypass):{A.RST}\n")
-    _w(f"  {A.CYN}1{A.RST}. All presets (none + light + medium + heavy) {A.GRN}(recommended){A.RST}\n")
-    _w(f"  {A.CYN}2{A.RST}. No fragmentation\n")
-    _w(f"  {A.CYN}3{A.RST}. Light only\n")
-    _w(f"  {A.CYN}4{A.RST}. Heavy only\n")
-    _w(f" Choice [1]: ")
-    _fl()
-    try:
-        frag_ch = input().strip() or "1"
-    except (EOFError, KeyboardInterrupt, OSError):
-        return None
-    frag_map = {"1": "all", "2": "none", "3": "light", "4": "heavy"}
-    frag_preset = frag_map.get(frag_ch, "all")
+def _wizard_ports(pcfg: PipelineConfig, step: str) -> int:
+    own = pcfg.parsed["port"]
+    all_ports = CF_HTTP_PORTS if pcfg.parsed["security"] == "none" else CF_HTTPS_PORTS
+    error = ""
+    while True:
+        pick = _wizard_choice(f"{step}: Ports", [
+            f"The port of your config ({own})",
+            f"All Cloudflare ports ({', '.join(map(str, all_ports))})", "Other ports"])
+        if pick <= 0:
+            return pick
+        if pick == 1:
+            pcfg.probe_ports = [own]
+            return pick
+        if pick == 2:
+            pcfg.probe_ports = list(dict.fromkeys([own, *all_ports]))
+            return pick
+        while True:
+            text = _wizard_text(f"{step}: Ports", [f" {A.DIM}For example: 443, 8443{A.RST}"], error)
+            if text is None:
+                return -1
+            if not text:
+                break
+            parts = [p for p in re.split(r"[\s,;]+", text) if p]
+            if parts and all(p.isascii() and p.isdigit() and 1 <= int(p[:9]) <= 65535 for p in parts):
+                pcfg.probe_ports = list(dict.fromkeys(map(int, parts)))
+                return pick
+            error = "Ports are numbers from 1 to 65535"
 
-    # Transport: locked to original -- server/tunnel only supports what it's configured for
-    transport_variants = []
-    _w(f"\n {A.DIM}Transport: {A.WHT}{_net}{A.RST}{A.DIM} (from config -- only testing {_net}){A.RST}\n")
 
-    # Step 3: Custom IPs
-    _w(f"\n {A.BOLD}Step 3:{A.RST} {A.CYN}IP source:{A.RST}\n")
-    _w(f"  {A.CYN}1{A.RST}. Random CF IPs ({len(CF_TEST_IPS)} IPs across all ranges) {A.GRN}(recommended){A.RST}\n")
-    # Check if clean_ips.txt exists from Clean IP Finder
-    _clean_ip_path = os.path.join(RESULTS_DIR, "clean_ips.txt")
-    _clean_count = 0
-    if os.path.isfile(_clean_ip_path):
-        try:
-            with open(_clean_ip_path, "r") as _cf:
-                _clean_count = sum(1 for l in _cf if l.strip() and not l.startswith("#"))
-        except OSError:
-            pass
-    if _clean_count > 0:
-        _w(f"  {A.CYN}2{A.RST}. Clean IP Finder results ({_clean_count} IPs from {_clean_ip_path})\n")
-    else:
-        _w(f"  {A.CYN}2{A.RST}. Clean IP Finder results {A.DIM}(none found -- run [f] first){A.RST}\n")
-    _w(f"  {A.CYN}3{A.RST}. Load from file path\n")
-    _w(f"  {A.CYN}4{A.RST}. Enter IPs/CIDRs manually\n")
-    _w(f" Choice [1]: ")
-    _fl()
-    try:
-        ip_ch = input().strip() or "1"
-    except (EOFError, KeyboardInterrupt, OSError):
-        return None
+def _wizard_intensity(pcfg: PipelineConfig, step: str) -> int:
+    limits = [500, 1500, 3000, 7500]
+    pick = _wizard_choice(f"{step}: How many combinations of IP and fragment to test at most", [
+        "500", "1,500", "3,000", "7,500",
+    ], default=2, notes=(f" {A.DIM}More takes longer. Ctrl+C stops the test and keeps the results.{A.RST}",))
+    if pick > 0:
+        pcfg.max_expansion = limits[pick - 1]
+    return pick
 
-    custom_ips: List[str] = []
-    if ip_ch == "2":
-        if _clean_count > 0:
-            custom_ips = expand_custom_ips(_clean_ip_path)
-            if custom_ips:
-                _w(f" {A.GRN}Loaded {len(custom_ips)} IPs from clean_ips.txt{A.RST}\n")
-                _fl()
-            else:
-                _w(f" {A.RED}Failed to read clean_ips.txt{A.RST}\n"); _fl()
-                time.sleep(1); return None
-        else:
-            _w(f" {A.RED}No clean IPs found. Run Clean IP Finder [f] from the main menu first.{A.RST}\n")
-            _fl(); time.sleep(2); return None
-    elif ip_ch == "3":
-        _w(f" {A.CYN}Enter file path:{A.RST}\n ")
-        _w(f" {A.DIM}e.g. results/clean_ips.txt or /path/to/ips.txt{A.RST}\n ")
-        _fl()
-        try:
-            raw_ips = input().strip()
-        except (EOFError, KeyboardInterrupt, OSError):
+
+def tui_pipeline_input() -> Optional[PipelineConfig]:
+    """Wizard for the pipeline. Returns its settings, or None if cancelled."""
+    error = ""
+    while True:
+        uri = _wizard_text("Xray Pipeline Test: your config", [
+            " Finds the Cloudflare IPs and fragment settings that work best with your",
+            " own config. The config must be behind Cloudflare (CDN, Tunnel or Worker),",
+            " or use REALITY.", "", f" {A.CYN}Paste your vless:// or vmess:// link:{A.RST}"], error)
+        if not uri:
             return None
-        if raw_ips:
-            custom_ips = expand_custom_ips(raw_ips)
-            if not custom_ips:
-                _w(f" {A.RED}No valid IPs found in file.{A.RST}\n"); _fl()
-                time.sleep(1); return None
-            _w(f" {A.GRN}Loaded {len(custom_ips)} IPs{A.RST}\n")
-            _fl()
-        else:
-            _w(f" {A.RED}No path entered.{A.RST}\n"); _fl()
-            time.sleep(1); return None
-    elif ip_ch == "4":
-        _w(f" {A.CYN}Enter IPs, CIDRs (comma-separated):{A.RST}\n ")
-        _w(f" {A.DIM}e.g. 104.16.0.0/24, 172.67.1.1{A.RST}\n ")
-        _fl()
-        try:
-            raw_ips = input().strip()
-        except (EOFError, KeyboardInterrupt, OSError):
-            return None
-        if raw_ips:
-            custom_ips = expand_custom_ips(raw_ips)
-            if not custom_ips:
-                _w(f" {A.RED}No valid IPs found.{A.RST}\n"); _fl()
-                time.sleep(1); return None
-            _w(f" {A.GRN}Expanded to {len(custom_ips)} IPs{A.RST}\n")
-            _fl()
-        else:
-            _w(f" {A.RED}No IPs entered.{A.RST}\n"); _fl()
-            time.sleep(1); return None
-
-    # Step 4: Ports to scan
-    _orig_port = int(parsed.get("port", 443))
-    _w(f"\n {A.BOLD}Step 4:{A.RST} {A.CYN}Ports to scan per IP:{A.RST}\n")
-    _w(f"  {A.CYN}1{A.RST}. Original port ({_orig_port}) only {A.GRN}(recommended){A.RST}\n")
-    _w(f"  {A.CYN}2{A.RST}. All CF HTTPS ports (443, 8443, 2053, 2083, 2087, 2096)\n")
-    _w(f"  {A.CYN}3{A.RST}. Custom ports\n")
-    _w(f" Choice [1]: ")
-    _fl()
-    try:
-        port_ch = input().strip() or "1"
-    except (EOFError, KeyboardInterrupt, OSError):
-        return None
-
-    if port_ch == "2":
-        probe_ports = list(CF_HTTPS_PORTS)
-        if _orig_port not in probe_ports:
-            probe_ports.insert(0, _orig_port)
-    elif port_ch == "3":
-        _w(f" {A.CYN}Enter ports (comma-separated):{A.RST} ")
-        _fl()
-        try:
-            raw_ports = input().strip()
-        except (EOFError, KeyboardInterrupt, OSError):
-            return None
-        probe_ports = []
-        for p in raw_ports.split(","):
-            p = p.strip()
-            if p.isdigit() and 1 <= int(p) <= 65535:
-                probe_ports.append(int(p))
-        if not probe_ports:
-            _w(f" {A.RED}No valid ports. Using {_orig_port}.{A.RST}\n"); _fl()
-            probe_ports = [_orig_port]
-    else:
-        probe_ports = [_orig_port]
-
-    # Step 5: Test intensity (max variations in expansion)
-    _n_frags = len(XRAY_FRAG_PRESETS.get(frag_preset, XRAY_FRAG_PRESETS.get("all", [])))
-    _potential = 120 * max(1, _n_frags)
-    _w(f"\n {A.BOLD}Step 5:{A.RST} {A.CYN}Test intensity:{A.RST}\n")
-    _w(f" {A.DIM}How many IP x fragment combinations to test in expansion.{A.RST}\n")
-    _w(f" {A.DIM}More = better coverage but takes longer.{A.RST}\n\n")
-    _w(f"  {A.CYN}1{A.RST}. {A.WHT}Quick{A.RST}      500 variations   {A.DIM}~2-3 min{A.RST}\n")
-    _w(f"  {A.CYN}2{A.RST}. {A.WHT}Normal{A.RST}    1,500 variations   {A.DIM}~5-8 min{A.RST} {A.GRN}(recommended){A.RST}\n")
-    _w(f"  {A.CYN}3{A.RST}. {A.WHT}Thorough{A.RST}  3,000 variations   {A.DIM}~10-15 min{A.RST}\n")
-    _w(f"  {A.CYN}4{A.RST}. {A.WHT}Maximum{A.RST}   7,500 variations   {A.DIM}~25-40 min{A.RST}\n")
-    _w(f"\n Choice [2]: ")
-    _fl()
-    try:
-        _int_ch = input().strip() or "2"
-    except (EOFError, KeyboardInterrupt, OSError):
-        return None
-    _int_map = {"1": 500, "2": 1500, "3": 3000, "4": 7500}
-    max_expansion = _int_map.get(_int_ch, 1500)
-    _w(f" {A.GRN}-> Up to {max_expansion:,} variations{A.RST}\n")
-
-    return PipelineConfig(
-        uri=uri, parsed=parsed,
-        sni_pool=sni_pool,
-        frag_preset=frag_preset,
-        transport_variants=transport_variants,
-        custom_ips=custom_ips,
-        probe_ports=probe_ports,
-        max_expansion=max_expansion,
-    )
+        pcfg, error = _pipeline_from_uri(uri)
+        if pcfg is None:
+            continue
+        sec = pcfg.parsed["security"]
+        if sec == "reality":
+            return pcfg  # one server, and its SNI belongs to its key: nothing to choose
+        steps = [_wizard_ips, _wizard_ports]
+        if sec == "tls":
+            steps = [_wizard_fragments, *steps, _wizard_intensity]
+        i = 0
+        while 0 <= i < len(steps):
+            pick = steps[i](pcfg, f"Step {i + 1} of {len(steps)}")
+            if pick < 0:
+                return None
+            i += 1 if pick else -1
+        if i > 0:
+            return pcfg
 
 
-async def _tui_run_pipeline(args, cli_uri: str = ""):
-    """Run the progressive xray pipeline in TUI mode."""
+def _pipeline_from_args(args, uri: str) -> Tuple[Optional[PipelineConfig], str]:
+    """Pipeline settings from the command line (--xray and its options)."""
+    pcfg, error = _pipeline_from_uri(uri, args.xray_frag)
+    if pcfg:
+        pcfg.max_expansion = 1500
+        if getattr(args, "subnets", None):
+            pcfg.custom_ips, note = expand_custom_ips(args.subnets)
+            if note:
+                print(f"  --subnets: {note}")
+            if not pcfg.custom_ips:
+                return None, "--subnets has no usable IPs"
+    return pcfg, error
 
-    # -- Input --
-    if cli_uri:
-        parsed = parse_vless_full(cli_uri) or parse_vmess_full(cli_uri)
-        if not parsed:
-            _w(A.SHOW)
-            print(f"  Invalid VLESS/VMess URI: {cli_uri[:60]}...")
-            time.sleep(2)
-            return
-        # Block non-CF, non-REALITY configs
-        _addr = parsed.get("address", "")
-        _sec = parsed.get("security") or "none"
-        _is_cf_smart = _is_cf_address(_addr) or (
-            _sec not in ("reality", "none", "") and _resolve_is_cf(_addr))
-        if not _is_cf_smart and _sec != "reality":
-            _w(A.SHOW)
-            _w(f"\n {A.RED}Server is not behind Cloudflare.{A.RST}\n")
-            _w(f"\n {A.DIM}Press any key to go back...{A.RST}\n")
-            _fl()
-            _read_key_blocking()
-            return
-        # No SNI rotation -- CF zone matching blocks cross-zone SNIs.
-        sni_pool = []
-        if getattr(args, "xray_sni", None):
-            sni_pool = [s.strip() for s in args.xray_sni.split(",") if s.strip()]
-        frag_preset = getattr(args, "xray_frag", "all")
-        # REALITY: no frag/transport expansion
-        if _sec == "reality":
-            frag_preset = "none"
-            transport_vars = []
-        else:
-            transport_vars = ["ws", "xhttp"]
-        pcfg = PipelineConfig(
-            uri=cli_uri, parsed=parsed,
-            sni_pool=sni_pool, frag_preset=frag_preset,
-            transport_variants=transport_vars,
-            max_expansion=1500,
-        )
+
+def _pipeline_xray(args) -> Optional[str]:
+    """The xray to use; installs one if there is none. None after printing the reason."""
+    custom = getattr(args, "xray_bin", None)
+    path = xray_find_binary(custom)
+    if path or custom:
+        return path
+    print("  xray-core not found, installing it to ~/.cfray/bin/")
+    return xray_install()
+
+
+def _new_pipeline_state(args) -> XrayTestState:
+    xst = XrayTestState()
+    xst.check_udp = bool(getattr(args, "udp", False))
+    xst.check_censorship = bool(getattr(args, "check_censorship", False))
+    xst.keep = max(0, args.xray_keep)
+    return xst
+
+
+async def _tui_run_pipeline(args, uri: str = "") -> str:
+    """Run the pipeline with a dashboard, for --xray or after the wizard.
+    Returns "quit" if the user pressed Q in the results, else ""."""
+    if uri:
+        pcfg, error = _pipeline_from_args(args, uri)
+        if pcfg is None:
+            print(f"\n  Error: {_clean(error)}")
     else:
         pcfg = tui_pipeline_input()
-        if pcfg is None:
-            return
-
-    # -- Xray binary --
+        _w(A.CLR + A.HOME)
     _w(A.SHOW)
-    _w(f"\n {A.DIM}Looking for xray-core binary...{A.RST}\n")
-    _fl()
-    xray_bin = xray_find_binary(getattr(args, "xray_bin", None))
+    if pcfg is None:
+        if uri and _is_tty():
+            _pause()
+        return ""
+    xray_bin = _pipeline_xray(args)
     if not xray_bin:
-        _w(f" {A.YEL}Xray not found. Installing to ~/.cfray/bin/...{A.RST}\n")
-        _fl()
-        xray_bin = xray_install()
-        if not xray_bin:
-            _w(f" {A.RED}ERROR: Could not install xray-core.{A.RST}\n")
-            _fl()
-            time.sleep(3)
-            return
-    _w(f" {A.GRN}OK{A.RST} Using {xray_bin}\n")
-    _fl()
-
-    # -- Pipeline execution --
-    xst = XrayTestState()
+        if _is_tty():
+            _pause()
+        return ""
+    xst = _new_pipeline_state(args)
     xdash = await _run_pipeline_core(xst, pcfg, xray_bin)
-    await _post_pipeline_results(xst, xdash, args)
+    return await _post_pipeline_results(xst, xdash, args)
+
+
+def run_headless_pipeline(args) -> int:
+    """--xray URI --no-tui: run the pipeline with plain text output.
+    Returns the exit code: 0 if something works and is saved, else 1; 130 or 143 after a signal."""
+    pcfg, error = _pipeline_from_args(args, args.xray)
+    if pcfg is None:
+        print(f"Error: {_clean(error)}")
+        return 1
+    xray_bin = _pipeline_xray(args)
+    if not xray_bin:
+        return 1
+    p = pcfg.parsed
+    print(f"Config: {p['protocol']}/{p['type']}/{p['security']} at {_endpoint(p['address'], p['port'])}")
+    print(f"Xray:   {'.'.join(map(str, _xray_version(xray_bin)))} ({xray_bin})")
+    xst = _new_pipeline_state(args)
+    shown = {"line": "", "warning": ""}
+
+    def warn():
+        if xst.preflight_warning and xst.preflight_warning != shown["warning"]:
+            shown["warning"] = xst.preflight_warning
+            print(f"Warning: {_clean(xst.preflight_warning)}")
+
+    def show():
+        warn()
+        stage = next((s for s in xst.pipeline_stages if s["status"] == "active"), None)
+        line = f"{stage['label']}: {xst.done_count}/{xst.total}" if stage else _clean(xst.phase_label)
+        if xst.variations:
+            line += f", {xst.alive_count} work"
+        elif xst.live_ip_ports:
+            line += f", {len(xst.live_ip_ports)} IPs answer"
+        if line != shown["line"]:
+            shown["line"] = line
+            print(line, flush=True)
+
+    asyncio.run(_run_pipeline(xst, pcfg, xray_bin, show, 2.0, args.output or "", args.output_configs or ""))
+    warn()
+    print(_clean(xst.phase_label))
+    for i, v in enumerate(_best_variations(xst, xst.keep), 1):
+        extra = [f"speed {v.speed_mbps:.2f} MB/s"] if v.speed_mbps > 0 else []
+        extra += [f"fragments {v.fragment['length']}"] if v.fragment else []
+        extra += [f"{name} {'yes' if ok else 'no'}" for name, ok in (
+            ("UDP", v.udp_ok), ("blocked site opens", v.censorship_ok)) if ok is not None]
+        print("  ".join([f"{i:>3}. {_endpoint(v.address, v.port):<21} {_clean(v.sni)}", f"connect {v.connect_ms:.0f} ms",
+                         f"TTFB {v.ttfb_ms:.0f} ms", *extra, f"score {v.score:.1f}"]))
+    print("\n".join(filter(None, [_clean(xst.message), _pipeline_notify(xst, getattr(args, "notify", ""))])))
+    return xst.exit_code or (0 if xst.saved else 1)
 
 
 # ─── Xray Server Deploy — Core Functions ──────────────────────────────────────
@@ -6048,6 +5464,8 @@ def deploy_check_prerequisites() -> Tuple[bool, str]:
         return False, "Cannot detect root status"
     if not shutil.which("systemctl"):
         return False, "systemd not found (systemctl not in PATH)"
+    if not os.path.isdir("/run/systemd/system"):
+        return False, "systemd is not running on this system (container or WSL without systemd?)"
     return True, ""
 
 
@@ -6070,55 +5488,48 @@ def deploy_detect_server_ip() -> str:
 
 
 def deploy_check_port(port: int) -> bool:
-    """Check if a TCP port is free."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("", port))
-        return True
-    except OSError:
+    """Check if a TCP port is free (IPv4 and IPv6)."""
+    if not 1 <= port <= 65535:
         return False
-    finally:
-        s.close()
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            s = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue  # no IPv6 on this system
+        with s:
+            try:
+                # Like the server itself: a port in TIME_WAIT is free
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s.bind(("", port))
+            except OSError:
+                return False
+    return True
 
 
 def deploy_generate_uuid() -> str:
     """Generate a random UUID v4."""
-    import uuid as _uuid_mod
-    return str(_uuid_mod.uuid4())
+    return str(uuid_mod.uuid4())
 
 
-def deploy_generate_reality_keys(xray_bin: str) -> Tuple[str, str]:
-    """Generate x25519 key pair using xray binary. Returns (private, public).
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
-    Handles both output formats:
-    - Old: "Private key: xxx\\nPublic key: yyy"
-    - New: "PrivateKey: xxx\\nPassword: yyy"  (Password = public key)
-    """
+
+def deploy_generate_reality_keys() -> Tuple[str, str]:
+    """New REALITY key pair (private, public), as Xray writes them."""
+    priv, pub = _x25519_keypair()
+    return _b64url(priv), _b64url(pub)
+
+
+def deploy_reality_public(priv: str) -> str:
+    """Public key of a REALITY private key; '' if the key is invalid."""
     try:
-        kw = {}
-        if sys.platform == "win32":
-            kw["creationflags"] = 0x08000000
-        result = subprocess.run(
-            [xray_bin, "x25519"],
-            capture_output=True, text=True, timeout=10, **kw,
-        )
-        if result.returncode != 0:
-            return "", ""
-        private_key = ""
-        public_key = ""
-        for line in result.stdout.strip().splitlines():
-            line = line.strip()
-            low = line.lower()
-            if low.startswith("private key:") or low.startswith("privatekey:"):
-                private_key = line.split(":", 1)[1].strip()
-            elif low.startswith("public key:") or low.startswith("publickey:"):
-                public_key = line.split(":", 1)[1].strip()
-            elif low.startswith("password:"):
-                # New xray format: "Password" is the public key
-                public_key = line.split(":", 1)[1].strip()
-        return private_key, public_key
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return "", ""
+        raw = _b64_decode(priv)
+    except (ValueError, TypeError):
+        return ""
+    return _b64url(_x25519_public(raw)) if len(raw) == 32 else ""
 
 
 def deploy_generate_short_id() -> str:
@@ -6126,1114 +5537,1212 @@ def deploy_generate_short_id() -> str:
     return os.urandom(4).hex()
 
 
-def _build_single_inbound(parsed: dict, ds: "DeployState", index: int) -> dict:
-    """Build a single server inbound from a parsed client config dict."""
-    protocol = parsed.get("protocol", "vless")
-    if protocol not in ("vless", "vmess"):
-        raise ValueError(f"Unsupported protocol: {protocol}")
+def _deploy_hostname(text: str) -> str:
+    """Domain name in its ASCII form. A pasted scheme, path or port is dropped."""
+    host = re.sub(r"^[a-z]+://", "", text.strip().lower()).split("/")[0]
+    host = re.sub(r":\d+$", "", host).rstrip(".")
     try:
-        raw_port = ds.listen_port if index == 0 else int(parsed.get("port", 443))
-    except (ValueError, TypeError):
-        raw_port = 443
-    port = raw_port if 1 <= raw_port <= 65535 else 443
+        name = host.encode("idna").decode()
+    except UnicodeError:
+        name = ""
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if len(name) > 253 or not re.fullmatch(rf"(?:{label}\.)+(?!\d+$){label}", name):
+        raise ValueError(f"'{text.strip()}' is not a domain name (example: www.example.com)")
+    return name
 
-    inbound: dict = {
-        "tag": f"inbound-{index}",
-        "port": port,
-        "listen": "::",
-        "protocol": protocol,
-        "settings": {},
-        "streamSettings": {},
-        "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
-    }
 
-    # -- Settings (clients) --
-    uuid_val = parsed.get("uuid", "")
-    if not uuid_val:
-        uuid_val = deploy_generate_uuid()
-    if protocol == "vmess":
+def _deploy_address(text: str) -> str:
+    """Server address for the client links: IPv4, IPv6 (with or without []) or a domain."""
+    text = text.strip()
+    try:
+        ip = ipaddress.ip_address(re.sub(r"^\[(.*)\]$", r"\1", text))
+    except ValueError:
         try:
-            alter_id = int(parsed.get("aid", 0))
-        except (ValueError, TypeError):
-            alter_id = 0
-        inbound["settings"] = {
-            "clients": [{
-                "id": uuid_val,
-                "alterId": alter_id,
-            }],
-        }
-    else:  # vless
-        client: dict = {"id": uuid_val}
-        flow = parsed.get("flow", "")
-        if flow:
-            client["flow"] = flow
-        inbound["settings"] = {
-            "clients": [client],
-            "decryption": "none",
-        }
+            return _deploy_hostname(text)
+        except ValueError:
+            raise ValueError(f"'{text}' is not an IP address or domain name") from None
+    if "%" in text or ip.is_unspecified or ip.is_multicast or ip.is_loopback or (
+            ip.version == 6 and ip.is_link_local):
+        raise ValueError(f"clients cannot connect to {text}")
+    return str(ip)
 
-    # -- Stream Settings --
-    net = parsed.get("type", "tcp")
-    sec = parsed.get("security", "none")
+
+def _deploy_dest_problem(domain: str) -> str:
+    """REALITY borrows the TLS 1.3 handshake of a real site; '' if *domain* offers one."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    try:
+        with socket.create_connection((domain, 443), timeout=5) as raw, \
+                ctx.wrap_socket(raw, server_hostname=domain):
+            return ""
+    except (OSError, ValueError) as e:
+        return (f"{domain}:443 does not answer with TLS 1.3 from this server ({e}). "
+                "REALITY clients could not connect")
+
+
+def _deploy_prepare(parsed: dict) -> Tuple[dict, List[str]]:
+    """Turn a parsed link into a config this server can offer. Returns (config, notes).
+
+    Server config and client link are both built from the result, so they agree.
+    ValueError says why a link cannot be deployed."""
+    p, notes = copy.deepcopy(parsed), []
+    net, sec = p.get("type") or "tcp", p.get("security") or "none"
+    if net in ("h2", "http"):
+        raise ValueError("the HTTP/2 transport was removed from Xray; use xhttp")
+    if net not in ("tcp", "ws", "httpupgrade", "grpc", "xhttp"):
+        raise ValueError(f"transport '{net}' cannot be deployed (use tcp, ws, grpc or xhttp)")
+    if sec not in ("reality", "tls", "none"):
+        raise ValueError(f"security '{sec}' cannot be deployed (use reality, tls or none)")
+    if (p.get("encryption") or "none") != "none":
+        raise ValueError("the link uses VLESS encryption and the matching private key exists "
+                         "only on its original server; remove encryption= from the link")
+    _vless_id_bytes(p["uuid"])
+    if sec == "reality" and p["protocol"] == "vmess":
+        raise ValueError("REALITY needs VLESS; use security tls or none for VMess")
+    if sec == "reality" and net in ("ws", "httpupgrade"):
+        raise ValueError(f"REALITY does not work with {net}; use tcp, grpc or xhttp")
+
+    if sec == "none" and p["protocol"] == "vless":
+        notes.append("Xray clients refuse VLESS without TLS or REALITY: using VMess instead")
+        p.update(protocol="vmess", scy="auto", extra_params={})
+    if p["protocol"] == "vmess":
+        p.update(aid=0, flow="")
+
+    http_header = net == "tcp" and p.get("headerType") == "http"
+    if net == "tcp" and (p.get("headerType") or "none") not in ("none", "http"):
+        raise ValueError(f"header type '{p['headerType']}' cannot be deployed")
+    if net == "grpc":
+        if p.get("headerType") == "multi":
+            p["mode"] = "multi"
+        # VMess links keep the service name in "path"
+        service = p.get("serviceName") or p.get("path") or ""
+        if service.count("/") == 1:  # Xray takes "/x" for a path without a service name
+            service = service.lstrip("/")
+        p.update(serviceName=service if service.strip("/") else "grpc", path="/",
+                 headerType="multi" if p.get("mode") == "multi" else "")
+    else:
+        path = p.get("path") or "/"
+        p.update(serviceName="", path=path if path.startswith("/") else "/" + path,
+                 headerType="http" if http_header else "")
+
+    flow = p.get("flow") or ""
+    if flow and (net != "tcp" or sec == "none" or http_header):
+        notes.append("flow removed: it needs tcp with TLS or REALITY")
+        p["flow"] = ""
+    elif flow not in ("", "xtls-rprx-vision", "xtls-rprx-vision-udp443"):
+        raise ValueError(f"flow '{flow}' is not supported by Xray")
+
+    if sec == "none":
+        p.update(sni="", alpn="")
+    elif sec == "reality":
+        p.update(sni=_deploy_hostname(p.get("sni") or DEPLOY_REALITY_DEST), alpn="",
+                 fp=p.get("fp") or "chrome")
+    else:
+        try:
+            p["sni"] = _deploy_hostname(_infer_orig_sni(p))
+        except ValueError:
+            raise ValueError("TLS needs a domain name that belongs to this server") from None
+        # The upgrade needs HTTP/1.1 and gRPC needs h2, whatever the link says
+        if net in ("ws", "httpupgrade"):
+            p["alpn"] = "http/1.1"
+        elif net == "grpc" and "h2" not in (p.get("alpn") or "h2").split(","):
+            p["alpn"] = "h2"
+
+    # Of the unknown link parameters only these fit another server; the rest
+    # (pinned certificates, ECH, ...) describes the original one.
+    old, extra = p.get("extra_params") or {}, {}
+    if net == "grpc" and old.get("authority"):
+        extra["authority"] = old["authority"]
+    if net == "xhttp" and old.get("extra"):
+        try:
+            xhttp = json.loads(old["extra"])
+        except (ValueError, RecursionError):
+            xhttp = None
+        if not isinstance(xhttp, dict):
+            raise ValueError("the xhttp 'extra' parameter is not a JSON object")
+        for name in [k for k in xhttp if k.lower() == "downloadsettings"]:  # Xray ignores the case
+            del xhttp[name]
+            notes.append("separate xhttp download server removed")
+        if xhttp:
+            extra["extra"] = json.dumps(xhttp, separators=(",", ":"))
+    p.update(type=net, security=sec, extra_params=extra, pbk="", sid="")
+    return p, notes
+
+
+def _build_single_inbound(parsed: dict, ds: "DeployState", index: int) -> dict:
+    """Server inbound for a config from _deploy_prepare."""
+    net, sec = parsed["type"], parsed["security"]
+    client = {"id": parsed["uuid"]}
+    settings: dict = {"clients": [client]}
+    if parsed["protocol"] == "vless":
+        settings["decryption"] = "none"
+        if parsed.get("flow"):
+            client["flow"] = "xtls-rprx-vision"  # "-udp443" is a client-only option
+
     stream: dict = {"network": net, "security": sec}
-
-    # Security layer
     if sec == "reality":
-        sni_val = parsed.get("sni", "") or "www.google.com"
         stream["realitySettings"] = {
             "show": False,
-            "dest": f"{sni_val}:443",
+            "dest": f"{parsed['sni']}:443",
             "xver": 0,
-            "serverNames": [sni_val],
+            "serverNames": [parsed["sni"]],
             "privateKey": ds.reality_private_key,
-            "shortIds": [ds.reality_short_id or ""],
+            "shortIds": [ds.reality_short_id],
         }
     elif sec == "tls":
-        tls_settings: dict = {
-            "certificates": [{
-                "certificateFile": ds.tls_cert_path or "/usr/local/etc/xray/cert.pem",
-                "keyFile": ds.tls_key_path or "/usr/local/etc/xray/key.pem",
-            }],
+        cert, key = ds.certs[parsed["sni"]]
+        # serverName has no effect here; it lets the Connection Manager rebuild the links
+        stream["tlsSettings"] = {
+            "serverName": parsed["sni"],
+            "certificates": [{"certificateFile": cert, "keyFile": key}],
         }
-        alpn = parsed.get("alpn", "")
-        if alpn:
-            tls_settings["alpn"] = alpn.split(",")
-        stream["tlsSettings"] = tls_settings
+        if parsed.get("alpn"):
+            stream["tlsSettings"]["alpn"] = parsed["alpn"].split(",")
 
-    # Transport layer
     if net == "ws":
-        ws_cfg: dict = {"path": parsed.get("path", "/")}
-        stream["wsSettings"] = ws_cfg
+        stream["wsSettings"] = {"path": parsed["path"]}
+    elif net == "httpupgrade":
+        stream["httpupgradeSettings"] = {"path": parsed["path"]}
     elif net == "grpc":
-        sn = parsed.get("serviceName") or parsed.get("path", "")
-        if sn == "/":
-            sn = ""
-        stream["grpcSettings"] = {"serviceName": sn or "grpc"}
-    elif net in ("h2", "http"):
-        host_val = parsed.get("host") or parsed.get("sni", "")
-        stream["httpSettings"] = {
-            "host": [host_val] if host_val else [],
-            "path": parsed.get("path", "/"),
-        }
-    elif net in ("xhttp", "splithttp"):
-        stream["network"] = "xhttp"
-        xhttp_cfg: dict = {"path": parsed.get("path", "/xhttp")}
-        mode = parsed.get("mode", "")
-        if mode and mode != "auto":
-            xhttp_cfg["mode"] = mode
-        stream["xhttpSettings"] = xhttp_cfg
-    elif net == "tcp":
-        htype = parsed.get("headerType", "")
-        if htype == "http":
-            stream["tcpSettings"] = {
-                "header": {
-                    "type": "http",
-                    "response": {
-                        "version": "1.1",
-                        "status": "200",
-                        "reason": "OK",
-                    },
-                },
-            }
+        stream["grpcSettings"] = {"serviceName": parsed["serviceName"]}
+    elif net == "xhttp":
+        stream["xhttpSettings"] = {"path": parsed["path"]}
+        if parsed.get("mode") and parsed["mode"] != "auto":
+            stream["xhttpSettings"]["mode"] = parsed["mode"]
+        if parsed["extra_params"].get("extra"):
+            stream["xhttpSettings"]["extra"] = json.loads(parsed["extra_params"]["extra"])
+    elif parsed.get("headerType") == "http":
+        stream["tcpSettings"] = {"header": {
+            "type": "http",
+            "request": {"path": [parsed["path"]]},
+            "response": {"version": "1.1", "status": "200", "reason": "OK"},
+        }}
 
-    inbound["streamSettings"] = stream
-    return inbound
+    return {
+        "tag": f"inbound-{index}",
+        "port": parsed["port"],
+        "listen": "::",
+        "protocol": parsed["protocol"],
+        "settings": settings,
+        "streamSettings": stream,
+        "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+    }
 
 
 def build_server_config(ds: "DeployState") -> dict:
     """Build Xray server JSON config from DeployState."""
-    config = {
+    if not ds.reality_private_key and any(p["security"] == "reality" for p in ds.parsed_configs):
+        ds.reality_private_key, ds.reality_public_key = deploy_generate_reality_keys()
+        ds.reality_short_id = deploy_generate_short_id()
+    ds.server_config = {
         "log": {"loglevel": "warning"},
-        "inbounds": [],
+        "inbounds": [_build_single_inbound(p, ds, i) for i, p in enumerate(ds.parsed_configs)],
         "outbounds": [
             {"tag": "direct", "protocol": "freedom"},
             {"tag": "block", "protocol": "blackhole"},
         ],
         "routing": {
-            "domainStrategy": "AsIs",
+            # Names are resolved first, so "localhost" cannot get around the rule
+            "domainStrategy": "IPIfNonMatch",
             "rules": [
-                {"type": "field", "ip": ["geoip:private"], "outboundTag": "block"},
+                {"type": "field", "ip": list(DEPLOY_PRIVATE_NETS), "outboundTag": "block"},
             ],
         },
     }
-
-    for i, parsed in enumerate(ds.parsed_configs):
-        inbound = _build_single_inbound(parsed, ds, i)
-        config["inbounds"].append(inbound)
-
-    ds.server_config = config
-    return config
+    return ds.server_config
 
 
-def build_client_uri_for_server(parsed: dict, ds: "DeployState", tag: str, index: int = 0) -> str:
+def build_client_uri_for_server(parsed: dict, ds: "DeployState", tag: str) -> str:
     """Build a client URI pointing to the deployed server."""
-    p = copy.copy(parsed)
-    p["address"] = ds.server_ip
-    try:
-        p["port"] = int(ds.listen_port if index == 0 else parsed.get("port", 443))
-    except (ValueError, TypeError):
-        p["port"] = 443
-    if p.get("security") == "reality" and ds.reality_public_key:
-        p["pbk"] = ds.reality_public_key
-    if p.get("security") == "reality" and ds.reality_short_id:
-        p["sid"] = ds.reality_short_id
-
-    sni = p.get("sni") or p.get("host") or ""
-    return _build_uri(p, sni, tag)
+    p = dict(parsed, address=ds.server_ip)
+    if p["security"] == "reality":
+        p.update(pbk=ds.reality_public_key, sid=ds.reality_short_id)
+    return _build_uri(p, p["sni"], tag)
 
 
-def deploy_fresh_config(
-    protocol: str, transport: str, security: str,
-    port: int, uuid_val: str, sni: str, ds: "DeployState",
-) -> dict:
-    """Generate a fresh parsed-config dict for from-scratch deployment."""
-    parsed = {
+def deploy_fresh_config(protocol: str, transport: str, security: str,
+                        port: int, uuid_val: str, sni: str) -> dict:
+    """Parsed-config dict for a from-scratch deployment (see _deploy_prepare)."""
+    vision = protocol == "vless" and security == "reality" and transport == "tcp"
+    return {
         "protocol": protocol,
         "uuid": uuid_val,
-        "address": ds.server_ip,
+        "address": "",
         "port": port,
-        "name": f"cfray-{protocol}-{transport}",
         "type": transport,
         "security": security,
         "sni": sni,
         "host": sni,
-        "path": "/ws" if transport == "ws" else ("/xhttp" if transport in ("xhttp", "splithttp") else ("/" if transport in ("h2", "http") else "")),
-        "fp": "chrome",
-        "flow": "xtls-rprx-vision" if (protocol == "vless" and security == "reality" and transport == "tcp") else "",
+        "path": {"ws": "/ws", "xhttp": "/xhttp"}.get(transport, "/"),
+        "fp": "" if security == "none" else "chrome",
+        "flow": "xtls-rprx-vision" if vision else "",
         "alpn": "h2,http/1.1" if security == "tls" else "",
-        "encryption": "none",
-        "serviceName": "grpc" if transport == "grpc" else "",
-        "headerType": "",
-        "mode": "auto" if transport in ("xhttp", "splithttp") else "",
-        "pbk": ds.reality_public_key if security == "reality" else "",
-        "sid": ds.reality_short_id if security == "reality" else "",
-        "spx": "",
+        "scy": "auto",
+        "mode": "auto",
     }
-    if protocol == "vmess":
-        parsed["aid"] = 0
-        parsed["scy"] = "auto"
-    return parsed
-
-
-def generate_configless_base(
-    server: str, port: int, uuid_val: str, protocol: str = "vless",
-) -> List[Tuple[str, dict]]:
-    """Generate base (uri, parsed) configs for config-less pipeline mode.
-
-    Creates ws/tls and xhttp/tls variants (plus vmess/ws/tls if vmess protocol).
-    Returns list of (uri_string, parsed_dict) tuples.
-    """
-    results: List[Tuple[str, dict]] = []
-    default_sni = "speed.cloudflare.com"
-
-    transports = ["ws", "xhttp"]
-    for transport in transports:
-        path = "/ws" if transport == "ws" else "/xhttp"
-        parsed = {
-            "protocol": protocol,
-            "uuid": uuid_val,
-            "address": server,
-            "port": port,
-            "name": f"cfray-{protocol}-{transport}",
-            "type": transport,
-            "security": "tls",
-            "sni": default_sni,
-            "host": default_sni,
-            "path": path,
-            "fp": "chrome",
-            "flow": "",
-            "alpn": "h2,http/1.1",
-            "encryption": "none",
-            "serviceName": "",
-            "headerType": "",
-            "pbk": "",
-            "sid": "",
-            "spx": "",
-            "mode": "auto" if transport == "xhttp" else "",
-        }
-        if protocol == "vmess":
-            parsed["aid"] = 0
-            parsed["scy"] = "auto"
-        uri = _build_uri(parsed, default_sni, parsed["name"])
-        results.append((uri, parsed))
-
-    # If VMess, also add a VLESS ws/tls variant for broader testing
-    if protocol == "vmess":
-        vless_parsed = {
-            "protocol": "vless", "uuid": uuid_val,
-            "address": server, "port": port,
-            "name": "cfray-vless-ws", "type": "ws",
-            "security": "tls", "sni": default_sni, "host": default_sni,
-            "path": "/ws", "fp": "chrome", "flow": "",
-            "alpn": "h2,http/1.1", "encryption": "none",
-            "serviceName": "", "headerType": "",
-            "pbk": "", "sid": "", "spx": "", "mode": "",
-        }
-        vless_uri = build_vless_uri(vless_parsed, default_sni, "cfray-vless-ws")
-        results.append((vless_uri, vless_parsed))
-
-    return results
 
 
 # ─── Xray Server Deploy — Pipeline Functions ─────────────────────────────
 
 
+def _deploy_mark(paths: List[str], certbot_domain: str = ""):
+    """Remember what cfray created on this server, so that uninstall removes only that."""
+    data: dict = {}
+    with contextlib.suppress(OSError, ValueError):
+        data = json.loads(_read_text(DEPLOY_MARKER))
+    if not isinstance(data, dict):
+        data = {}
+    if not os.path.isdir(DEPLOY_XRAY_CONFIG_DIR):
+        os.makedirs(DEPLOY_XRAY_CONFIG_DIR)
+        paths = [DEPLOY_XRAY_CONFIG_DIR, *paths]
+    created = data.get("created") or []
+    domains = data.get("certbot_domains") or []
+    data["created"] = created + [p for p in paths if p not in created]
+    data["certbot_domains"] = domains + [d for d in [certbot_domain] if d and d not in domains]
+    _write_private(DEPLOY_MARKER, json.dumps(data, indent=2) + "\n")
+
+
+def _xray_version_line(path: str) -> str:
+    """First line of `xray version`; '' if the file is missing or does not run."""
+    try:
+        r = subprocess.run([path, "version"], capture_output=True, text=True,
+                           errors="replace", timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip().splitlines()[0] if r.returncode == 0 and r.stdout.startswith("Xray") else ""
+
+
+def _deploy_copy(src: str, dst: str, mode: int):
+    """Copy in one step: *dst* may be a running program and is never half-written."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".cfray-new"
+    try:
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
 def deploy_install_xray_system() -> Tuple[bool, str]:
     """Install xray to /usr/local/bin/ with geo files. Returns (ok, message)."""
-    if os.path.isfile(DEPLOY_XRAY_BIN):
-        try:
-            result = subprocess.run([DEPLOY_XRAY_BIN, "version"],
-                                    capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
-                ver = result.stdout.strip().splitlines()[0] if result.stdout.strip() else "unknown"
-                return True, f"Xray already installed: {ver}"
-        except (OSError, subprocess.SubprocessError):
-            pass
+    ver = _xray_version_line(DEPLOY_XRAY_BIN)
+    if ver:
+        return True, f"Xray already installed: {ver}"
 
-    local_bin = xray_find_binary()
-    if not local_bin:
-        local_bin = xray_install()
-    if not local_bin:
-        return False, "Failed to download Xray binary"
-
+    found = [shutil.which("xray"), os.path.join(XRAY_BIN_DIR, "xray")]
+    src = next((b for b in found if b and b != DEPLOY_XRAY_BIN and _xray_version_line(b)), None)
+    src = src or xray_install()
+    if not src:
+        return False, "Failed to download Xray"
+    ver = _xray_version_line(src)
+    if not ver:
+        return False, f"{src} does not run on this system"
+    created = [DEPLOY_XRAY_BIN]
+    if not os.path.isdir(DEPLOY_XRAY_SHARE):
+        created.append(DEPLOY_XRAY_SHARE)
     try:
-        os.makedirs(os.path.dirname(DEPLOY_XRAY_BIN), exist_ok=True)
-        shutil.copy2(local_bin, DEPLOY_XRAY_BIN)
-        os.chmod(DEPLOY_XRAY_BIN, 0o755)
+        _deploy_copy(src, DEPLOY_XRAY_BIN, 0o755)
+        # Our config does not need the geo files, but configs edited by hand may
+        for name in ("geoip.dat", "geosite.dat"):
+            geo, dst = os.path.join(XRAY_BIN_DIR, name), os.path.join(DEPLOY_XRAY_SHARE, name)
+            if os.path.isfile(geo) and not os.path.exists(dst):
+                _deploy_copy(geo, dst, 0o644)
+                created.append(dst)
+        _deploy_mark(created)
     except OSError as e:
-        return False, f"Failed to install to {DEPLOY_XRAY_BIN}: {e}"
-
-    try:
-        os.makedirs(DEPLOY_XRAY_SHARE, exist_ok=True)
-        for gf in ("geoip.dat", "geosite.dat"):
-            src = os.path.join(XRAY_BIN_DIR, gf)
-            if os.path.isfile(src):
-                shutil.copy2(src, os.path.join(DEPLOY_XRAY_SHARE, gf))
-    except OSError:
-        pass  # geo files are optional
-
-    return True, f"Installed to {DEPLOY_XRAY_BIN}"
+        return False, f"Failed to install Xray: {e}"
+    return True, f"Installed {ver}"
 
 
-def deploy_write_config(ds: "DeployState") -> Tuple[bool, str]:
-    """Write server config JSON with backup of existing."""
-    try:
-        os.makedirs(DEPLOY_XRAY_CONFIG_DIR, exist_ok=True)
-        if os.path.isfile(DEPLOY_XRAY_CONFIG):
-            os.makedirs(DEPLOY_XRAY_BACKUP_DIR, exist_ok=True)
-            ts = time.strftime("%Y%m%d_%H%M%S")
-            backup = os.path.join(DEPLOY_XRAY_BACKUP_DIR, f"config_{ts}.json")
-            shutil.copy2(DEPLOY_XRAY_CONFIG, backup)
-
-        config_str = json.dumps(ds.server_config, indent=2, ensure_ascii=False)
-        tmp_path = DEPLOY_XRAY_CONFIG + ".tmp"
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(config_str + "\n")
-            os.replace(tmp_path, DEPLOY_XRAY_CONFIG)
-        except BaseException:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-            raise
-        return True, DEPLOY_XRAY_CONFIG
-    except OSError as e:
-        return False, f"Failed to write config: {e}"
+def _xray_failure(output: str) -> str:
+    """The line of xray's output that says why it stopped."""
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    # with the colon: systemd has its own "Failed to start xray.service"
+    why = next((ln for ln in reversed(lines) if "Failed to start:" in ln), lines[-1] if lines else "no output")
+    return _clean(why.rstrip(" |.")[-400:])
 
 
-def deploy_validate_config() -> Tuple[bool, str]:
-    """Run xray to validate the config file."""
+def deploy_validate_config(path: str = "") -> Tuple[bool, str]:
+    """Let xray check a config file (default: the live one)."""
     try:
         result = subprocess.run(
-            [DEPLOY_XRAY_BIN, "run", "-test", "-c", DEPLOY_XRAY_CONFIG],
-            capture_output=True, text=True, timeout=10,
+            [DEPLOY_XRAY_BIN, "run", "-test", "-c", path or DEPLOY_XRAY_CONFIG],
+            capture_output=True, text=True, errors="replace", timeout=20,
         )
         if result.returncode == 0:
             return True, "Config validated OK"
-        err_msg = (result.stderr or result.stdout).strip()[:200]
-        return False, f"Config validation failed: {err_msg}"
+        return False, f"Xray rejects the config: {_xray_failure(result.stdout + result.stderr)}"
     except FileNotFoundError:
-        return False, "Xray binary not found — cannot validate config"
+        return False, "Xray binary not found, cannot validate config"
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"Validation error: {e}"
 
 
-def deploy_setup_certbot(domain: str) -> Tuple[bool, str, str]:
-    """Try to obtain TLS cert via certbot. Returns (ok, cert_path, key_path)."""
-    if not domain:
-        return False, "", ""
-    # Validate domain: must look like a hostname (no flags, no special chars)
-    if not re.match(r'^[a-zA-Z0-9]([a-zA-Z0-9._-]{0,253}[a-zA-Z0-9])?$', domain):
-        return False, "", ""
-    # Certbot standalone needs port 80
-    if not deploy_check_port(80):
-        return False, "", ""
-    certbot = shutil.which("certbot")
-    if not certbot:
-        for cmd in (
-            ["apt-get", "install", "-y", "certbot"],
-            ["yum", "install", "-y", "certbot"],
-            ["dnf", "install", "-y", "certbot"],
-        ):
-            try:
-                result = subprocess.run(cmd, capture_output=True, timeout=120)
-                if result.returncode == 0:
-                    certbot = shutil.which("certbot")
-                    break
-            except (OSError, subprocess.SubprocessError):
-                continue
+def _deploy_check_cert(cert: str, key: str, domain: str) -> str:
+    """Do a TLS handshake with the certificate in memory, like a client would.
 
-    if not certbot:
-        return False, "", ""
-
+    ValueError if clients cannot use it; returns a warning or ''."""
+    for path in (cert, key):
+        if not os.path.isfile(path):
+            raise ValueError(f"file not found: {path}")
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
-        result = subprocess.run(
-            [certbot, "certonly", "--standalone", "--agree-tos",
-             "--register-unsafely-without-email", "-d", domain,
-             "--non-interactive"],
-            capture_output=True, text=True, timeout=120,
-        )
-        if result.returncode == 0:
-            cert = f"/etc/letsencrypt/live/{domain}/fullchain.pem"
-            key = f"/etc/letsencrypt/live/{domain}/privkey.pem"
-            if os.path.isfile(cert) and os.path.isfile(key):
-                # Copy certs to xray config dir for reliable access
-                try:
-                    os.makedirs(DEPLOY_XRAY_CONFIG_DIR, exist_ok=True)
-                    dst_cert = os.path.join(DEPLOY_XRAY_CONFIG_DIR, "cert.pem")
-                    dst_key = os.path.join(DEPLOY_XRAY_CONFIG_DIR, "key.pem")
-                    shutil.copy2(cert, dst_cert)
-                    shutil.copy2(key, dst_key)
-                    os.chmod(dst_cert, 0o644)
-                    os.chmod(dst_key, 0o600)
-                    return True, dst_cert, dst_key
-                except OSError:
-                    return True, cert, key
-        return False, "", ""
-    except (OSError, subprocess.SubprocessError):
-        return False, "", ""
-
-
-def deploy_systemd_service() -> Tuple[bool, str]:
-    """Write systemd unit, enable and start xray service."""
-    try:
-        with open(DEPLOY_XRAY_SERVICE, "w", encoding="utf-8") as f:
-            f.write(DEPLOY_SYSTEMD_UNIT)
+        server.load_cert_chain(cert, key, password=lambda: "")
+    except ssl.SSLError as e:
+        if e.reason == "KEY_VALUES_MISMATCH":
+            raise ValueError("the private key does not belong to the certificate") from None
+        raise ValueError(f"not a usable PEM certificate and unencrypted key ({e.reason or e})") from None
     except OSError as e:
-        return False, f"Failed to write service file: {e}"
+        raise ValueError(f"cannot read certificate or key: {e}") from None
 
-    for cmd, label in [
-        (["systemctl", "daemon-reload"], "daemon-reload"),
-        (["systemctl", "enable", "xray"], "enable"),
-        (["systemctl", "restart", "xray"], "start"),
-    ]:
+    def problem(client: ssl.SSLContext) -> str:
+        to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+        c = client.wrap_bio(to_client, to_server, server_hostname=domain)
+        s = server.wrap_bio(to_server, to_client, server_side=True)
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            if result.returncode != 0:
-                return False, f"systemctl {label} failed: {result.stderr.strip()[:100]}"
-        except (OSError, subprocess.SubprocessError) as e:
-            return False, f"systemctl {label} error: {e}"
+            for _ in range(5):
+                with contextlib.suppress(ssl.SSLWantReadError):
+                    c.do_handshake()
+                    return ""
+                with contextlib.suppress(ssl.SSLWantReadError):
+                    s.do_handshake()
+        except ssl.SSLCertVerificationError as e:
+            return e.verify_message
+        except ssl.SSLError as e:
+            return e.reason or str(e)
+        return "TLS handshake failed"
 
-    time.sleep(1)
+    itself = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    itself.load_verify_locations(cert)
+    itself.verify_flags |= 0x80000  # X509_V_FLAG_PARTIAL_CHAIN: the certificate is its own root
+    why = problem(itself)
+    if why:
+        raise ValueError(f"certificate cannot be used for {domain}: {why}")
+    public = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    public.load_default_certs()
+    why = problem(public)
+    return why and (f"this system does not trust the certificate ({why}). Clients will refuse it "
+                    "unless a CDN is in front. Use the full chain file, not only the certificate")
+
+
+def deploy_setup_certbot(domain: str) -> Tuple[str, str]:
+    """Get a Let's Encrypt certificate. Returns (cert, key); ValueError says what failed.
+
+    The live files are used directly, so the server gets renewed certificates."""
+    live = f"/etc/letsencrypt/live/{domain}"
+    cert, key = f"{live}/fullchain.pem", f"{live}/privkey.pem"
+    restart = "systemctl restart xray"
     try:
-        result = subprocess.run(
-            ["systemctl", "is-active", "xray"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.stdout.strip() == "active":
-            return True, "Xray service running"
-        return False, f"Service status: {result.stdout.strip()}"
+        _deploy_check_cert(cert, key, domain)
+    except ValueError:
+        pass
+    else:  # already there: only make sure that xray sees a renewed certificate
+        hook = "/etc/letsencrypt/renewal-hooks/deploy/cfray-xray"
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                if restart in _read_text(f"/etc/letsencrypt/renewal/{domain}.conf"):
+                    return cert, key
+            if not os.path.exists(hook):
+                os.makedirs(os.path.dirname(hook), exist_ok=True)
+                with open(hook, "w", encoding="utf-8") as f:
+                    f.write(f"#!/bin/sh\n{restart}\n")
+                os.chmod(hook, 0o755)
+                _deploy_mark([hook])
+        except OSError as e:
+            raise ValueError(f"cannot write {hook}: {e}") from None
+        return cert, key
+
+    def last_line(r) -> str:
+        lines = [ln.strip() for ln in (r.stdout + "\n" + r.stderr).splitlines() if ln.strip()]
+        lines = [ln for ln in lines if not ln.startswith(("Ask for help", "See the logfile"))]
+        why = next((ln for ln in lines if ln.startswith("Detail:")), lines[-1] if lines else "no output")
+        return why[-300:]
+
+    def run(cmd: List[str], timeout: int):
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+
+    if not deploy_check_port(80):
+        raise ValueError("port 80 is in use, certbot needs it for the domain check")
+    try:
+        if not shutil.which("certbot"):
+            manager = next((m for m in ("apt-get", "dnf", "yum") if shutil.which(m)), "")
+            if not manager:
+                raise ValueError("certbot is not installed")
+            if manager == "apt-get":
+                run(["apt-get", "update"], 300)  # fresh images have empty package lists
+            r = run([manager, "install", "-y", "certbot"], 600)
+            if r.returncode != 0 or not shutil.which("certbot"):
+                raise ValueError(f"could not install certbot: {last_line(r)}")
+        r = run(["certbot", "certonly", "--standalone", "--non-interactive", "--agree-tos",
+                 "--register-unsafely-without-email", "--cert-name", domain, "-d", domain,
+                 "--deploy-hook", restart], 300)
+        if r.returncode != 0:
+            raise ValueError(f"certbot: {last_line(r)}")
+        _deploy_mark([], domain)
     except (OSError, subprocess.SubprocessError) as e:
-        return False, f"Status check failed: {e}"
+        raise ValueError(f"certbot: {e}") from None
+    _deploy_check_cert(cert, key, domain)
+    return cert, key
+
+
+def _deploy_start_service() -> Tuple[bool, str]:
+    """Install the systemd unit and start xray. On failure the previous unit comes back."""
+    unit = DEPLOY_XRAY_SERVICE
+    new, old = unit + ".cfray-new", unit + ".cfray-old"
+    was_enabled = _systemctl("is-enabled", "xray")[0]
+    replaced = ok = False
+    msg = "interrupted"
+    try:
+        current = saved = ""
+        with contextlib.suppress(FileNotFoundError):
+            current = _read_text(unit)
+        if current != DEPLOY_SYSTEMD_UNIT:
+            if current and not current.startswith(DEPLOY_SYSTEMD_UNIT.split("\n")[0]):
+                saved = f"; your old xray.service is saved as {_backup_file(unit)}"
+            with open(new, "w", encoding="utf-8") as f:
+                f.write(DEPLOY_SYSTEMD_UNIT)
+            os.chmod(new, 0o644)
+            replaced = True
+            if os.path.lexists(unit):  # rename, because it can be a symlink (masked unit)
+                os.replace(unit, old)
+            os.replace(new, unit)
+        for cmd in (["daemon-reload"], ["enable", "xray"]):
+            done, out = _systemctl(*cmd)
+            if not done:
+                msg = f"systemctl {cmd[0]} failed: {out[:200]}"
+                break
+        else:
+            ok, msg = _restart_xray_service()
+            if ok:
+                msg += saved
+    except OSError as e:
+        msg = f"cannot write {unit}: {e}"
+    finally:
+        if not ok:
+            with _signals_ignored():
+                if not was_enabled:
+                    _systemctl("disable", "--now", "xray")
+                if replaced:
+                    with contextlib.suppress(OSError):
+                        os.remove(unit)
+                    with contextlib.suppress(OSError):
+                        os.replace(old, unit)
+                    _systemctl("daemon-reload")
+                _systemctl("reset-failed", "xray")
+        for path in (new, old) if ok else (new,):
+            with contextlib.suppress(OSError):
+                os.remove(path)
+    return ok, msg
 
 
 def deploy_run_pipeline(ds: "DeployState", print_fn) -> bool:
-    """Run the full deploy pipeline. Returns True on success."""
-
-    # Direct Mode: write config.json + systemd
-    steps = [
-        ("Installing Xray binary", deploy_install_xray_system),
-        ("Writing server config", lambda: deploy_write_config(ds)),
-        ("Validating config", deploy_validate_config),
-        ("Setting up systemd service", deploy_systemd_service),
-    ]
-
-    for label, step_fn in steps:
-        print_fn(f"  [{label}]...")
-        ok, msg = step_fn()
-        if ok:
-            print_fn(f"    OK: {msg}")
-            ds.steps_done.append(label)
-        else:
-            print_fn(f"    FAILED: {msg}")
-            ds.error = f"{label}: {msg}"
-            return False
-
-    # Generate client URIs
-    ds.client_uris = []
-    try:
-        for i, parsed in enumerate(ds.parsed_configs):
-            tag = f"cfray-{parsed.get('protocol', 'vless')}-{i + 1}"
-            uri = build_client_uri_for_server(parsed, ds, tag, index=i)
-            ds.client_uris.append(uri)
-    except (KeyError, ValueError, TypeError) as e:
-        print_fn(f"    FAILED to generate client URIs: {e}")
-        ds.error = f"URI generation: {e}"
+    """Install and start the server for ds.parsed_configs. Returns True on success."""
+    def failed(msg: str) -> bool:
+        ds.error = msg
+        print_fn(f"    FAILED: {msg}")
         return False
 
+    try:
+        build_server_config(ds)
+        ds.client_uris = [
+            build_client_uri_for_server(p, ds, f"cfray-{p['protocol']}-{i + 1}")
+            for i, p in enumerate(ds.parsed_configs)]
+        paths: List[str] = []
+        if not os.path.exists(DEPLOY_MARKER):
+            # Servers deployed by cfray before it kept a marker have exactly this unit
+            with contextlib.suppress(FileNotFoundError):
+                before = DEPLOY_SYSTEMD_UNIT.split("\n", 1)[1].replace(" CAP_DAC_READ_SEARCH", "")
+                if _read_text(DEPLOY_XRAY_SERVICE) == before:
+                    paths = [DEPLOY_XRAY_BIN, DEPLOY_XRAY_CONFIG_DIR, DEPLOY_XRAY_SHARE]
+        _deploy_mark(paths)
+    except OSError as e:
+        return failed(f"Cannot prepare the server: {e}")
+
+    print_fn("  [Installing Xray]...")
+    ok, msg = deploy_install_xray_system()
+    if not ok:
+        return failed(msg)
+    print_fn(f"    OK: {msg}")
+
+    print_fn("  [Checking config and starting the service]...")
+    ok, msg, ds.backup = _apply_server_config(ds.server_config, restart=_deploy_start_service)
+    if ds.backup:
+        print_fn(f"    Previous config saved as {ds.backup}")
+    if not ok:
+        return failed(msg)
+    print_fn(f"    OK: {msg}")
+    with contextlib.suppress(OSError):
+        _deploy_mark([DEPLOY_XRAY_CONFIG, DEPLOY_XRAY_SERVICE])
+        # An older config may have been readable for everybody; ours holds keys and runs as root
+        os.chown(DEPLOY_XRAY_CONFIG, 0, 0)
+        os.chmod(DEPLOY_XRAY_CONFIG, 0o600)
     return True
 
 
 def deploy_save_results(ds: "DeployState") -> str:
     """Save client URIs and deployment info to results/deploy_<ts>.txt."""
     try:
-        os.makedirs(RESULTS_DIR, exist_ok=True)
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        path = _results_path(f"deploy_{ts}.txt")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(f"# Xray Server Deploy - {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write(f"# Server IP: {ds.server_ip}\n")
-            f.write(f"# Port: {ds.listen_port}\n")
-            f.write(f"# Config: {DEPLOY_XRAY_CONFIG}\n\n")
-            f.write("# Client URIs (paste into v2rayNG / Nekobox / Hiddify):\n\n")
-            for uri in ds.client_uris:
-                f.write(uri + "\n")
-            f.write(f"\n# Server config JSON:\n")
-            f.write(json.dumps(ds.server_config, indent=2) + "\n")
+        path = _results_path(f"deploy_{time.strftime('%Y%m%d_%H%M%S')}.txt")
+        _write_private(path, "\n".join([
+            f"# Xray Server Deploy - {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"# Server: {ds.server_ip}",
+            f"# Ports: {', '.join(str(p['port']) for p in ds.parsed_configs)}",
+            f"# Config: {DEPLOY_XRAY_CONFIG}",
+            "", "# Client URIs (paste into v2rayNG / Nekobox / Hiddify):", "",
+            *ds.client_uris,
+            "", "# Server config JSON:", json.dumps(ds.server_config, indent=2), ""]))
         return path
     except OSError as e:
         _dbg(f"deploy_save_results failed: {e}")
         return ""
 
 
+def _deploy_existing() -> Tuple[str, set]:
+    """What a deploy would replace: (description or '', ports of the running server)."""
+    cfg, err = _read_server_config()
+    running = _systemctl("is-active", "xray")[0]
+    if err:
+        return err, set()
+    inbounds = (cfg or {}).get("inbounds")
+    inbounds = [ib for ib in inbounds if isinstance(ib, dict)] if isinstance(inbounds, list) else []
+    if not inbounds:
+        return ("a running xray service with its own config file" if running and cfg is None else ""), set()
+    ports: set = set()
+    for ib in inbounds:
+        for m in re.finditer(r"(\d+)(?:-(\d+))?", str(ib.get("port", ""))):
+            low, high = int(m.group(1)), int(m.group(2) or m.group(1))
+            ports.update(range(low, min(high, 65535) + 1))
+    names = ", ".join(f"{ib.get('protocol', '?')}:{ib.get('port', '?')}" for ib in inbounds[:10])
+    more = ", ..." if len(inbounds) > 10 else ""
+    return _clean(f"{len(inbounds)} inbound(s): {names}{more}"), ports if running else set()
+
+
+def _deploy_port(text: str, ds: "DeployState") -> int:
+    """Port number that a new config can use; ValueError says why not."""
+    text = str(text).strip()
+    if not re.fullmatch(r"[0-9]{1,5}", text) or not 1 <= int(text) <= 65535:
+        raise ValueError(f"'{text}' is not a port (1-65535)")
+    port = int(text)
+    if any(p["port"] == port for p in ds.parsed_configs):
+        raise ValueError(f"port {port} is already used by another config of this deploy")
+    # The ports of the server that gets replaced become free
+    if port not in ds.own_ports and not deploy_check_port(port):
+        raise ValueError(f"port {port} is already in use by another program")
+    return port
+
+
+def _deploy_next_port(start: int, ds: "DeployState") -> int:
+    """First usable port from *start* upwards."""
+    for port in [*range(start, 65536), *range(1024, start)]:
+        with contextlib.suppress(ValueError):
+            return _deploy_port(str(port), ds)
+    raise ValueError("no free port left")
+
+
+# ─── Xray Server Deploy — Command Line ───────────────────────────────────────
+
+
+def _deploy_source_configs(source: str, sni: str) -> List[dict]:
+    """Deployable configs of a link or a file with links; duplicates count once.
+
+    *sni* replaces the domain of the links, if given."""
+    def load(uri: str) -> Tuple[dict, List[str]]:
+        parsed = _parse_uri(uri)
+        if sni:
+            parsed["sni"] = parsed["host"] = sni
+        return _deploy_prepare(parsed)
+
+    if "://" in source:
+        parsed, notes = load(source)
+        for note in notes:
+            print(f"  Note: {note}")
+        return [parsed]
+    path = os.path.expanduser(source)
+    if not os.path.isfile(path):
+        raise ValueError(f"'{source}' is not a vless:// or vmess:// link and not a file")
+    uris = _read_uris(path)
+    if not uris:
+        raise ValueError(f"no vless:// or vmess:// links in {path}")
+    out: List[dict] = []
+    seen = set()
+    for n, uri in enumerate(uris, 1):
+        try:
+            parsed, notes = load(uri)
+        except ValueError as e:
+            print(f"  Skipped link {n}: {_clean(str(e))}")
+            continue
+        # Links of a scan differ only in the Cloudflare address: one server config
+        same = json.dumps({k: v for k, v in parsed.items() if k not in ("address", "name")}, sort_keys=True)
+        if same in seen:
+            continue
+        seen.add(same)
+        for note in notes:
+            print(f"  Note for link {n}: {note}")
+        out.append(parsed)
+    if not out:
+        raise ValueError(f"none of the {len(uris)} links can be deployed")
+    return out
+
+
+def _deploy_state_from_args(args) -> "DeployState":
+    """Everything the wizard would ask, from the --deploy-* flags. ValueError = wrong input."""
+    ds = DeployState()
+    source = args.deploy if args.deploy not in (None, "", "interactive") else ""
+    sni = _deploy_hostname(args.deploy_sni) if args.deploy_sni else ""
+    if source:
+        configs = _deploy_source_configs(source, sni)
+        flags = [("protocol", args.deploy_protocol, "vless"), ("transport", args.deploy_transport, "tcp"),
+                 ("security", args.deploy_security, "reality")]
+        for name, value, default in flags:
+            if value not in (None, default):
+                print(f"  Note: --deploy-{name} is ignored, the link decides")
+    else:
+        security = args.deploy_security or "reality"
+        if security == "tls" and not sni:
+            try:  # a domain given as server address will do
+                sni = _deploy_hostname(args.deploy_ip or "")
+            except ValueError:
+                raise ValueError("TLS needs --deploy-sni DOMAIN") from None
+        parsed, notes = _deploy_prepare(deploy_fresh_config(
+            args.deploy_protocol or "vless", args.deploy_transport or "tcp", security,
+            443, deploy_generate_uuid(), sni))
+        for note in notes:
+            print(f"  Note: {note}")
+        configs = [parsed]
+
+    replaced, ds.own_ports = _deploy_existing()
+    for p in configs:
+        if args.deploy_port is not None:
+            first = not ds.parsed_configs
+            want = args.deploy_port if first else ds.parsed_configs[-1]["port"] + 1
+            p["port"] = _deploy_port(want, ds) if first else _deploy_next_port(want, ds)
+        elif any(q["port"] == p["port"] for q in ds.parsed_configs):
+            want, p["port"] = p["port"], _deploy_next_port(p["port"], ds)
+            print(f"  Note: port {want} is taken by an earlier link, using {p['port']}")
+        else:
+            try:
+                p["port"] = _deploy_port(p["port"], ds)
+            except ValueError as e:
+                raise ValueError(f"{e}; choose one with --deploy-port") from None
+        ds.parsed_configs.append(p)
+
+    if args.deploy_ip:
+        ds.server_ip = _deploy_address(args.deploy_ip)
+    else:
+        ds.server_ip = deploy_detect_server_ip()
+        if not ds.server_ip:
+            raise ValueError("could not detect the server address; use --deploy-ip")
+        print(f"  Server address: {ds.server_ip}")
+
+    for domain in dict.fromkeys(p["sni"] for p in configs if p["security"] == "reality"):
+        why = _deploy_dest_problem(domain)
+        if why:
+            print(f"  Warning: {_clean(why)}")
+    domains = list(dict.fromkeys(p["sni"] for p in configs if p["security"] == "tls"))
+    if bool(args.deploy_cert) != bool(args.deploy_key):
+        raise ValueError("--deploy-cert and --deploy-key belong together")
+    if args.deploy_cert and not domains:
+        print("  Note: --deploy-cert and --deploy-key are ignored, nothing uses TLS")
+    for domain in domains:
+        if args.deploy_cert:
+            cert, key = (os.path.abspath(os.path.expanduser(f)) for f in (args.deploy_cert, args.deploy_key))
+            warning = _deploy_check_cert(cert, key, domain)
+            if warning:
+                print(f"  Warning: {warning}")
+        else:
+            print(f"  Getting a certificate for {domain} with certbot...", flush=True)
+            cert, key = deploy_setup_certbot(domain)
+            print("  Certificate ready. Keep port 80 reachable and free: every renewal needs it.")
+        ds.certs[domain] = (cert, key)
+    if replaced:
+        print(f"  Replacing the existing server ({replaced}). Its client links stop working.")
+    return ds
+
+
+def deploy_from_cli(args) -> int:
+    """`--deploy` with a link, a file or --deploy-* flags: no questions. Returns the exit code."""
+    ok, err = deploy_check_prerequisites()
+    if not ok:
+        print(f"Error: {err}")
+        return 1
+    print("Deploying Xray server")
+    try:
+        ds = _deploy_state_from_args(args)
+    except ValueError as e:
+        print(f"Error: {_clean(str(e))}")
+        return 1
+    if not deploy_run_pipeline(ds, lambda msg: print(_clean(msg), flush=True)):
+        print("Deploy failed.")
+        return 1
+    print("\nClient links:")
+    for uri in ds.client_uris:
+        print(uri)
+    path = deploy_save_results(ds)
+    print(f"\nSaved to: {path}" if path else "\nCould not save the results file.")
+    return 0
+
+
 # ─── Xray Server Deploy — Server Config Management ───────────────────────────
 
 
-def _read_server_config() -> Optional[dict]:
-    """Read and parse the xray server config."""
+def _read_server_config() -> Tuple[Optional[dict], str]:
+    """Return (config, error). (None, "") means that there is no config file."""
     try:
-        with open(DEPLOY_XRAY_CONFIG, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            return data
-    except (OSError, ValueError):
-        pass
-    return None
+        data = json.loads(_read_text(DEPLOY_XRAY_CONFIG))
+    except FileNotFoundError:
+        return None, ""
+    except PermissionError:
+        return None, f"No permission to read {DEPLOY_XRAY_CONFIG} (run with sudo)"
+    except (OSError, ValueError, RecursionError) as e:
+        return None, f"{DEPLOY_XRAY_CONFIG} exists but cannot be read (comments or invalid JSON?): {e}"
+    if not isinstance(data, dict):
+        return None, f"{DEPLOY_XRAY_CONFIG} is not a JSON object"
+    return data, ""
 
 
-def _write_server_config(config: dict) -> bool:
-    """Write xray server config atomically with backup. Returns True on success."""
-    os.makedirs(DEPLOY_XRAY_CONFIG_DIR, exist_ok=True)
-    backup_dir = os.path.join(DEPLOY_XRAY_CONFIG_DIR, "backups")
-    os.makedirs(backup_dir, exist_ok=True)
-    # Validate JSON serialisable before touching disk
+def _backup_file(path: str) -> str:
+    """Copy a server file to the backup folder (owner-only). Returns the new path."""
+    os.makedirs(DEPLOY_XRAY_BACKUP_DIR, mode=0o700, exist_ok=True)
+    stem, ext = os.path.splitext(os.path.basename(path))
+    ts, n = time.strftime("%Y%m%d_%H%M%S"), 1
+    dst = os.path.join(DEPLOY_XRAY_BACKUP_DIR, f"{stem}_{ts}{ext}")
+    while os.path.exists(dst):
+        dst = os.path.join(DEPLOY_XRAY_BACKUP_DIR, f"{stem}_{ts}_{n}{ext}")
+        n += 1
+    with open(path, "rb") as src:
+        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            shutil.copyfileobj(src, out)
+    return dst
+
+
+def _apply_server_config(config: dict, restart=None) -> Tuple[bool, str, str]:
+    """Make *config* the live server config. Returns (ok, message, backup path).
+
+    Xray checks it first, in a temporary file, so a bad config never replaces a
+    good one. If the service does not stay up, the old config is put back.
+    *restart* starts the service and returns (ok, message)."""
+    restart = restart or _restart_xray_service
+    path = os.path.realpath(DEPLOY_XRAY_CONFIG)  # keep a symlinked config a symlink
+    tmp_path = path + ".cfray-new.json"          # xray needs the .json ending
+    backup = ""
     try:
-        data = json.dumps(config, indent=2)
-    except (TypeError, ValueError):
-        return False
-    # Backup existing config
-    if os.path.isfile(DEPLOY_XRAY_CONFIG):
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        try:
-            shutil.copy2(DEPLOY_XRAY_CONFIG, os.path.join(backup_dir, f"config_{ts}.json"))
-        except OSError:
-            pass
-    # Atomic write: write to tmp then rename
-    tmp_path = DEPLOY_XRAY_CONFIG + ".tmp"
-    try:
-        _fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(_fd, "w", encoding="utf-8") as f:
+        data = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
-        os.replace(tmp_path, DEPLOY_XRAY_CONFIG)
-        return True
-    except OSError:
-        try:
+            f.flush()
+            os.fsync(f.fileno())
+        ok, msg = deploy_validate_config(tmp_path)
+        if not ok:
+            return False, f"{msg}. Nothing was changed.", ""
+        if os.path.exists(path):
+            st = os.stat(path)
+            backup = _backup_file(path)
+            os.chown(tmp_path, st.st_uid, st.st_gid)
+            os.chmod(tmp_path, st.st_mode & 0o777)
+        os.replace(tmp_path, path)
+    except (OSError, TypeError, ValueError) as e:
+        return False, f"Cannot write the config: {e}. Nothing was changed.", ""
+    finally:
+        with contextlib.suppress(OSError):
             os.remove(tmp_path)
-        except OSError:
-            pass
-        return False
+
+    ok = False
+    msg = "interrupted"
+    was_active = _systemctl("is-active", "xray")[0]  # maybe with a config file somewhere else
+    try:
+        ok, msg = restart()
+    finally:
+        if not ok:
+            undone = "the new config was removed"
+            with _signals_ignored():
+                try:
+                    if backup:
+                        with open(backup, "rb") as src, open(path, "r+b") as dst:
+                            shutil.copyfileobj(src, dst)  # same inode: owner and mode stay
+                            dst.truncate()
+                        back, why = _restart_xray_service()
+                        undone = "the previous config is active again" if back else f"the previous config is back, but: {why}"
+                    else:
+                        os.remove(path)
+                        if was_active and _restart_xray_service()[0]:
+                            undone += " and the previous service runs again"
+                        else:
+                            _systemctl("stop", "xray")
+                except OSError as e:
+                    undone = f"could NOT restore the previous config ({e}); backup: {backup}"
+            msg = f"{msg} - {undone}"
+    return ok, msg, backup
+
+
+@contextlib.contextmanager
+def _signals_ignored():
+    """A second Ctrl+C or a closed terminal must not stop a rollback half-way and leave the server down."""
+    old = _signals_on(signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+
+
+def _systemctl(*cmd: str) -> Tuple[bool, str]:
+    """Run systemctl. Returns (ok, output or error)."""
+    try:
+        r = subprocess.run(["systemctl", *cmd], capture_output=True, text=True,
+                           errors="replace", timeout=60)
+        return r.returncode == 0, (r.stdout if r.returncode == 0 else r.stderr or r.stdout).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
 
 
 def _restart_xray_service() -> Tuple[bool, str]:
-    """Restart xray via systemctl. Returns (success, message)."""
-    if sys.platform in ("win32", "darwin"):
-        return False, "systemctl not available on this platform"
-    try:
-        result = subprocess.run(
-            ["systemctl", "restart", "xray"],
-            capture_output=True, text=True, timeout=15,
-        )
-        if result.returncode != 0:
-            return False, f"restart failed: {result.stderr.strip()[:100]}"
-    except (OSError, subprocess.SubprocessError) as e:
-        return False, f"restart error: {e}"
+    """Restart xray and check that it stays up. Returns (success, message)."""
+    def state() -> Tuple[str, str]:
+        ok, out = _systemctl("show", "xray", "-p", "ActiveState", "-p", "MainPID")
+        d = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln) if ok else {}
+        return d.get("ActiveState", "unknown"), d.get("MainPID", "0")
+
+    if sys.platform != "linux":
+        return False, "systemctl is not available on this platform"
+    since = int(time.time())
+    _systemctl("reset-failed", "xray")  # or systemd refuses after a few quick failures
+    ok, out = _systemctl("restart", "xray")
+    if not ok:
+        return False, f"restart failed: {_clean(out)[:200]}"
+    # systemd says "active" before xray has bound its ports, and restarts it when
+    # it dies. So the same process has to survive a few seconds.
     time.sleep(1)
+    _, pid = state()
+    time.sleep(2.5)
+    active, pid2 = state()
+    if active == "active" and pid == pid2 != "0":
+        return True, "Xray service running"
     try:
-        result = subprocess.run(
-            ["systemctl", "is-active", "xray"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.stdout.strip() == "active":
-            return True, "Xray service running"
-        return False, f"Service status: {result.stdout.strip()}"
-    except (OSError, subprocess.SubprocessError) as e:
-        return False, f"Status check: {e}"
+        log = subprocess.run(["journalctl", "-u", "xray", f"--since=@{since}", "-n", "50", "-o", "cat", "--no-pager"],
+                             capture_output=True, text=True, errors="replace", timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        log = ""
+    return False, f"xray did not stay up ({active}): {_xray_failure(log)}"
+
+
+def _cm_dict(d: dict, *names: str) -> dict:
+    """The first of these fields that holds an object. {} for null, lists, strings."""
+    return next((d[n] for n in names if isinstance(d.get(n), dict)), {})
+
+
+def _cm_text(value) -> str:
+    """A string field, or the first text of a list; '' for anything else."""
+    if isinstance(value, list):
+        value = next((v for v in value if isinstance(v, str) and v), "")
+    return value if isinstance(value, str) else ""
+
+
+def _cm_clients(inbound: dict) -> List[dict]:
+    """The users of an inbound (xray also accepts "users" for "clients")."""
+    settings = _cm_dict(inbound, "settings")
+    users = settings.get("clients") or settings.get("users")
+    return [c for c in users if isinstance(c, dict)] if isinstance(users, list) else []
+
+
+def _cm_ports(inbound: dict) -> List[Tuple[int, int]]:
+    """Port ranges of an inbound: 443, "443", "1000-2000", "80,443". Skips "env:NAME"."""
+    out = []
+    for part in str(inbound.get("port")).split(","):
+        m = re.fullmatch(r"\s*([0-9]{1,5})(?:\s*-\s*([0-9]{1,5}))?\s*", part)
+        if m:
+            out.append((int(m.group(1)), int(m.group(2) or m.group(1))))
+    return out
 
 
 def _parse_inbound_summary(inbound: dict) -> dict:
-    """Extract readable summary from a server inbound config."""
-    stream = inbound.get("streamSettings") or {}
-    if isinstance(stream, str):
-        try:
-            stream = json.loads(stream)
-        except (ValueError, TypeError):
-            stream = {}
-    if not isinstance(stream, dict):
-        stream = {}
-    clients = []
-    settings = inbound.get("settings") or {}
-    if isinstance(settings, str):
-        try:
-            settings = json.loads(settings)
-        except (ValueError, TypeError):
-            settings = {}
-    if not isinstance(settings, dict):
-        settings = {}
-    if isinstance(settings.get("clients"), list):
-        clients = settings["clients"]
+    """Printable summary of a server inbound config."""
+    stream = _cm_dict(inbound, "streamSettings")
+
+    def show(value, default: str) -> str:
+        return _clean(str(value)) if value not in (None, "") else default
+
     return {
-        "tag": inbound.get("remark") or inbound.get("tag", "?"),
-        "id": inbound.get("id"),
-        "protocol": inbound.get("protocol", "?"),
-        "port": inbound.get("port", "?"),
-        "transport": stream.get("network", "tcp"),
-        "security": stream.get("security", "none"),
-        "users": len(clients),
+        "tag": show(inbound.get("tag"), "?"),
+        "protocol": show(inbound.get("protocol"), "?"),
+        "port": show(inbound.get("port"), "?"),
+        "transport": show(stream.get("network") or stream.get("method"), "tcp"),
+        "security": show(stream.get("security"), "none"),
+        "users": len(_cm_clients(inbound)),
     }
 
 
-def _cm_build_client_uri(inbound: dict, uuid_val: str, server_ip: str) -> Optional[str]:
-    """Build a client URI from an existing inbound config + UUID. Returns None on failure."""
+def _cm_cert_names(pem: str) -> List[str]:
+    """Names in a PEM certificate, plain domains first. Falls back to the common name."""
     try:
-        stream = inbound.get("streamSettings") or {}
-        if isinstance(stream, str):
-            stream = json.loads(stream)
-        if not isinstance(stream, dict):
-            stream = {}
-        protocol = inbound.get("protocol", "vless")
-        port = int(inbound.get("port", 443))
-        transport = stream.get("network", "tcp")
-        security = stream.get("security", "none")
-        parsed: dict = {
-            "protocol": protocol, "address": server_ip,
-            "port": port, "uuid": uuid_val,
-            "type": transport, "security": security, "fp": "chrome",
-        }
-        # Transport paths
-        if transport == "ws":
-            ws = stream.get("wsSettings") or {}
-            parsed["path"] = ws.get("path", "/ws")
-            parsed["host"] = ws.get("headers", {}).get("Host", "")
-        elif transport in ("xhttp", "splithttp"):
-            parsed["type"] = "xhttp"
-            xh = stream.get("xhttpSettings") or stream.get("splithttpSettings") or {}
-            parsed["path"] = xh.get("path", "/xhttp")
-        elif transport == "grpc":
-            gs = stream.get("grpcSettings") or {}
-            parsed["serviceName"] = gs.get("serviceName", "grpc")
-        elif transport in ("h2", "http"):
-            hs = stream.get("httpSettings") or {}
-            parsed["path"] = hs.get("path", "/h2")
-        # Security: REALITY
-        sni = ""
-        if security == "reality":
-            rs = stream.get("realitySettings") or {}
-            snames = rs.get("serverNames") or []
-            sni = snames[0] if snames else ""
-            parsed["sni"] = sni
-            sid_list = rs.get("shortIds") or []
-            parsed["sid"] = sid_list[0] if sid_list else ""
-            # Derive public key from private key
-            priv = rs.get("privateKey", "")
-            if priv:
-                _xbin = xray_find_binary(None)
-                if _xbin:
-                    try:
-                        kw = {}
-                        if sys.platform == "win32":
-                            kw["creationflags"] = 0x08000000
-                        r = subprocess.run(
-                            [_xbin, "x25519", "-i", priv],
-                            capture_output=True, text=True, timeout=10, **kw,
-                        )
-                        for line in r.stdout.strip().splitlines():
-                            if line.strip().lower().startswith("public key:"):
-                                parsed["pbk"] = line.split(":", 1)[1].strip()
-                                break
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-            if protocol == "vless" and transport == "tcp":
-                parsed["flow"] = "xtls-rprx-vision"
-        elif security == "tls":
-            tls_s = stream.get("tlsSettings") or {}
-            sni = tls_s.get("serverName", "")
-            parsed["sni"] = sni
-        tag = f"cfray-{protocol}-{port}"
-        return _build_uri(parsed, sni, tag)
-    except (KeyError, ValueError, TypeError, IndexError):
-        return None
+        out = subprocess.run(
+            ["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-ext", "subjectAltName"],
+            input=pem, capture_output=True, text=True, errors="replace", timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    names = sorted(re.findall(r"DNS:([^,\s]+)", out), key=lambda n: n.startswith("*"))
+    names += re.findall(r"IP Address:([^,\s]+)", out)
+    return [_clean(n) for n in names or re.findall(r"CN=([^,+\s]+)", out)]
+
+
+def _cm_tls_name(tls: dict) -> str:
+    """Server name for the client links: the saved one, else from the certificate."""
+    name = _cm_text(tls.get("serverName"))
+    certs = tls.get("certificates")
+    for cert in certs if isinstance(certs, list) and not name else []:
+        if not isinstance(cert, dict):
+            continue
+        inline = cert.get("certificate")
+        pem = "\n".join(map(str, inline)) if isinstance(inline, list) else ""
+        with contextlib.suppress(OSError):
+            pem = pem or _read_text(_cm_text(cert.get("certificateFile")))
+        name = next(iter(_cm_cert_names(pem)), "").replace("*.", "www.")
+        if name:
+            break
+    return name
+
+
+def _cm_client_encryption(decryption: str) -> str:
+    """Client side of a VLESS Encryption "decryption" value. '' if it cannot be derived."""
+    parts = decryption.split(".")
+    if len(parts) < 4:
+        return ""
+    keys = []
+    for part in parts[3:]:
+        try:
+            raw = _b64_decode(part)
+        except ValueError:
+            continue  # padding settings: each side has its own
+        if len(raw) == 32:
+            keys.append(base64.urlsafe_b64encode(_x25519_public(raw)).decode().rstrip("="))
+        elif len(raw) == 64:
+            try:
+                out = subprocess.run([DEPLOY_XRAY_BIN, "mlkem768", "-i", part],
+                                     capture_output=True, text=True, timeout=10).stdout
+            except (OSError, subprocess.SubprocessError):
+                return ""
+            m = re.search(r"^Client:\s*(\S+)", out, re.M)
+            if not m:
+                return ""
+            keys.append(m.group(1))
+    ticket = "1rtt" if parts[2] in ("0s", "0") else "0rtt"
+    return ".".join([parts[0], parts[1], ticket] + keys) if keys else ""
+
+
+def _cm_share_links(inbound: dict, clients: List[dict], server_ip: str) -> Tuple[List[str], str]:
+    """Client links for these users of a server inbound. Returns (links, why there is none)."""
+    protocol = inbound.get("protocol")
+    if protocol not in ("vless", "vmess"):
+        return [], "links exist only for VLESS and VMess"
+    listen = _cm_text(inbound.get("listen"))
+    if listen.startswith(("/", "@", "127.")) or listen in ("::1", "localhost"):
+        return [], f"it listens on {_clean(listen)}, so clients cannot reach it directly"
+    ports = _cm_ports(inbound)
+    if not ports:
+        return [], "its port is not a number"
+    port = ports[0][0]
+    stream = _cm_dict(inbound, "streamSettings")
+    net = (_cm_text(stream.get("network") or stream.get("method")) or "tcp").lower()
+    net = _NET_ALIASES.get(net, net)
+    security = (_cm_text(stream.get("security")) or "none").lower()
+    if stream.get("finalmask"):
+        return [], "it uses finalmask, which cfray cannot put into a link"
+    parsed: dict = {
+        "protocol": protocol, "address": server_ip, "port": port,
+        "type": net, "security": security, "extra_params": {},
+        "fp": "" if security == "none" else "chrome",
+    }
+
+    if net == "tcp":
+        header = _cm_dict(_cm_dict(stream, "tcpSettings", "rawSettings"), "header")
+        if header.get("type") == "http":
+            request = _cm_dict(header, "request")
+            parsed["headerType"] = "http"
+            parsed["path"] = _cm_text(request.get("path")) or "/"
+            parsed["host"] = _cm_text(_cm_dict(request, "headers").get("Host"))
+    elif net in ("ws", "httpupgrade"):
+        opts = _cm_dict(stream, "wsSettings" if net == "ws" else "httpupgradeSettings")
+        parsed["path"] = _cm_text(opts.get("path")) or "/"
+        parsed["host"] = _cm_text(opts.get("host")) or _cm_text(_cm_dict(opts, "headers").get("Host"))
+    elif net == "xhttp":
+        opts = _cm_dict(stream, "xhttpSettings", "splithttpSettings")
+        parsed["path"] = _cm_text(opts.get("path")) or "/"
+        parsed["host"] = _cm_text(opts.get("host"))
+        parsed["mode"] = _cm_text(opts.get("mode")) or "auto"
+        # Padding and similar settings have to be the same on both sides
+        extra = {k: v for k, v in {**opts, **_cm_dict(opts, "extra")}.items()
+                 if k not in ("path", "host", "mode", "extra", "headers")}
+        if extra and protocol == "vmess":
+            return [], "a VMess link cannot carry its extra XHTTP settings"
+        if extra:
+            parsed["extra_params"]["extra"] = json.dumps(extra, separators=(",", ":"))
+    elif net == "grpc":
+        opts = _cm_dict(stream, "grpcSettings")
+        parsed["serviceName"] = _cm_text(opts.get("serviceName"))
+        parsed["path"] = ""
+        if opts.get("multiMode") is True:
+            parsed["headerType" if protocol == "vmess" else "mode"] = "multi"
+    else:
+        return [], f"cfray has no link format for the transport '{_clean(net)}'"
+
+    sni = ""
+    if security == "tls":
+        tls = _cm_dict(stream, "tlsSettings")
+        sni = _cm_tls_name(tls)
+        if not sni:
+            return [], "cannot read the domain from its TLS certificate"
+        alpn = tls.get("alpn")
+        if net in ("ws", "httpupgrade"):
+            parsed["alpn"] = "http/1.1"  # the upgrade does not work over h2
+        elif isinstance(alpn, list):
+            parsed["alpn"] = ",".join(a for a in alpn if isinstance(a, str))
+    elif security == "reality":
+        if protocol == "vmess":
+            return [], "VMess links cannot carry REALITY"
+        reality = _cm_dict(stream, "realitySettings")
+        sni = _cm_text(reality.get("serverNames"))
+        parsed["sid"] = _cm_text(reality.get("shortIds"))
+        parsed["pbk"] = deploy_reality_public(_cm_text(reality.get("privateKey")))
+        if not sni or not parsed["pbk"]:
+            return [], "its REALITY settings have no valid server name or private key"
+    elif security != "none":
+        return [], f"cfray has no link format for the security '{_clean(security)}'"
+
+    decryption = _cm_text(_cm_dict(inbound, "settings").get("decryption")) or "none"
+    if protocol == "vless" and decryption != "none":
+        parsed["encryption"] = _cm_client_encryption(decryption)
+        if not parsed["encryption"]:
+            return [], "cannot work out the client key for its VLESS Encryption"
+
+    links = []
+    for client in clients:
+        if not _cm_text(client.get("id")):
+            continue
+        user = dict(parsed, uuid=client["id"], sni=sni)
+        if protocol == "vless":
+            user["flow"] = _cm_text(client.get("flow"))
+        links.append(_build_uri(user, sni, f"cfray-{protocol}-{port}"))
+    return links, "" if links else "it has no users"
 
 
 # ─── Xray Server Deploy — TUI Functions ──────────────────────────────────────
 
 
-def _tui_deploy_detect_ip(ds: "DeployState"):
-    """Auto-detect server IP and prompt for override."""
-    _w(f"\n {A.DIM}Detecting server IP...{A.RST}")
-    _fl()
-    ds.server_ip = deploy_detect_server_ip()
-    if ds.server_ip:
-        _w(f" {A.GRN}{ds.server_ip}{A.RST}\n")
-    else:
-        _w(f" {A.YEL}could not detect{A.RST}\n")
-    _w(f" {A.BOLD}Server IP [{ds.server_ip or 'enter manually'}]:{A.RST} ")
-    _fl()
-    try:
-        ip_input = input().strip()
-    except (EOFError, KeyboardInterrupt, OSError):
-        return False
-    if ip_input:
-        try:
-            ipaddress.ip_address(ip_input)
-            ds.server_ip = ip_input
-        except ValueError:
-            _w(f" {A.RED}Invalid IP address.{A.RST}\n")
-            _fl()
-            time.sleep(1)
-            return False
-    if not ds.server_ip:
-        _w(f" {A.RED}No server IP.{A.RST}\n")
-        _fl()
-        time.sleep(1)
-        return False
-    return True
-
-
-def _tui_deploy_handle_security(parsed: dict, ds: "DeployState") -> bool:
-    """Handle REALITY key gen or TLS cert setup for an existing config."""
-    sec = parsed.get("security", "none")
-    if sec == "reality":
-        _w(f"\n {A.DIM}Generating REALITY keys...{A.RST}")
-        _fl()
-        xray_bin = xray_find_binary() or ""
-        if not xray_bin:
-            xray_bin = xray_install() or ""
-        if not xray_bin:
-            _w(f" {A.RED}Need Xray to generate keys.{A.RST}\n")
-            _fl()
-            time.sleep(2)
-            return False
-        priv, pub = deploy_generate_reality_keys(xray_bin)
-        if not priv or not pub:
-            _w(f" {A.RED}Key generation failed.{A.RST}\n")
-            _fl()
-            time.sleep(2)
-            return False
-        ds.reality_private_key = priv
-        ds.reality_public_key = pub
-        ds.reality_short_id = deploy_generate_short_id()
-        parsed["pbk"] = pub
-        parsed["sid"] = ds.reality_short_id
-        _w(f" {A.GRN}OK{A.RST}\n")
-    elif sec == "tls":
-        _w(f"\n {A.BOLD}TLS Certificate:{A.RST}\n")
-        _w(f"  {A.CYN}1{A.RST}. Auto-obtain via certbot\n")
-        _w(f"  {A.CYN}2{A.RST}. Enter cert/key paths\n")
-        _w(f" Choice [1]: ")
-        _fl()
-        try:
-            cc = input().strip() or "1"
-        except (EOFError, KeyboardInterrupt, OSError):
-            return False
-        ds.tls_domain = parsed.get("sni", "") or parsed.get("host", "")
-        if cc == "1" and not ds.tls_domain:
-            _w(f" {A.YEL}No domain found in config. Enter cert paths manually.{A.RST}\n")
-            cc = "2"
-        if cc == "1" and ds.tls_domain:
-            _w(f" {A.DIM}Running certbot for {ds.tls_domain}...{A.RST}\n")
-            _fl()
-            ok, cert, key = deploy_setup_certbot(ds.tls_domain)
-            if ok:
-                ds.tls_cert_path = cert
-                ds.tls_key_path = key
-                _w(f" {A.GRN}Certificate obtained!{A.RST}\n")
-            else:
-                _w(f" {A.RED}Certbot failed. Enter paths manually.{A.RST}\n")
-                cc = "2"
-        if cc == "2":
-            _w(f" {A.CYN}Certificate file path:{A.RST} ")
-            _fl()
-            try:
-                ds.tls_cert_path = input().strip()
-            except (EOFError, KeyboardInterrupt, OSError):
-                return False
-            _w(f" {A.CYN}Private key file path:{A.RST} ")
-            _fl()
-            try:
-                ds.tls_key_path = input().strip()
-            except (EOFError, KeyboardInterrupt, OSError):
-                return False
-            if not os.path.isfile(ds.tls_cert_path) or not os.path.isfile(ds.tls_key_path):
-                _w(f" {A.RED}Cert/key files not found.{A.RST}\n")
-                _fl()
-                time.sleep(1)
-                return False
-    return True
-
-
-def _tui_deploy_fresh_wizard(ds: "DeployState") -> Optional["DeployState"]:
-    """Wizard for generating a fresh Xray server config (supports multiple configs)."""
-    if not _tui_deploy_detect_ip(ds):
-        return None
-
-    ds.parsed_configs = []
-    config_num = 0
-    _reality_done = False
-    _tls_done = False
-    _saved_reality_sni = ""
-    _saved_tls_sni = ""
-
+def _deploy_ask(prompt: str, default: str = "", check=str):
+    """Ask until *check* accepts the answer; its ValueError tells the user why not."""
     while True:
-        if config_num > 0:
-            _w(f"\n {A.BOLD}{A.CYN}── Config #{config_num + 1} ──{A.RST}\n")
-
-        # Protocol
-        _w(f"\n {A.BOLD}Protocol:{A.RST}\n")
-        _w(f"  {A.CYN}1{A.RST}. VLESS {A.GRN}(recommended){A.RST}\n")
-        _w(f"  {A.CYN}2{A.RST}. VMess\n")
-        _w(f" Choice [1]: ")
+        _w(f"{prompt} ")
         _fl()
         try:
-            proto = input().strip() or "1"
-        except (EOFError, KeyboardInterrupt, OSError):
-            break
-        protocol = "vmess" if proto == "2" else "vless"
+            return check(_ask() or default)
+        except ValueError as e:
+            _w(f" {A.RED}{_clean(str(e))}{A.RST}\n")
 
-        # Security
-        _w(f"\n {A.BOLD}Security:{A.RST}\n")
-        _w(f"  {A.CYN}1{A.RST}. REALITY (no certs needed) {A.GRN}(recommended){A.RST}\n")
-        _w(f"  {A.CYN}2{A.RST}. TLS (needs domain + certificate)\n")
-        _w(f"  {A.CYN}3{A.RST}. None (no encryption)\n")
-        _w(f" Choice [1]: ")
-        _fl()
+
+def _deploy_yes(prompt: str) -> bool:
+    """[y/N] question; Enter means no."""
+    def check(text: str) -> bool:
+        if text.lower() not in ("y", "yes", "n", "no"):
+            raise ValueError("Please answer y or n")
+        return text.lower() in ("y", "yes")
+    return _deploy_ask(f" {A.CYN}{prompt} [y/N]:{A.RST}", "n", check)
+
+
+def _deploy_menu(title: str, options: List[Tuple[str, str]]) -> str:
+    """Numbered choice, the first option is the default. Returns the chosen value."""
+    _w(f"\n {A.BOLD}{title}:{A.RST}\n")
+    for i, (_, label) in enumerate(options, 1):
+        _w(f"  {A.CYN}{i}{A.RST}. {label}\n")
+
+    def check(text: str) -> str:
+        if text not in [str(i) for i in range(1, len(options) + 1)]:
+            raise ValueError(f"Please enter a number from 1 to {len(options)}")
+        return options[int(text) - 1][0]
+    return _deploy_ask(" Choice [1]:", "1", check)
+
+
+def _tui_deploy_cert(domain: str) -> Tuple[str, str]:
+    """Get certificate and key for *domain*, by certbot or from files. Asks until it works."""
+    while True:
+        how = _deploy_menu("TLS Certificate", [
+            ("certbot", f"Get one with certbot (Let's Encrypt; {domain} must point to this "
+                        "server, port 80 must be free and reachable)"),
+            ("paths", "Enter cert/key paths")])
         try:
-            sec_choice = input().strip() or "1"
-        except (EOFError, KeyboardInterrupt, OSError):
-            break
-        security = {"1": "reality", "2": "tls", "3": "none"}.get(sec_choice, "reality")
+            if how == "certbot":
+                _w(f" {A.DIM}Running certbot for {domain}...{A.RST}\n")
+                _fl()
+                cert, key = deploy_setup_certbot(domain)
+                _w(f" {A.GRN}Certificate ready.{A.RST} {A.DIM}Keep port 80 free: every renewal needs it.{A.RST}\n")
+            else:
+                cert, key = (os.path.abspath(os.path.expanduser(_deploy_ask(f" {A.CYN}{what} file path:{A.RST}")))
+                             for what in ("Certificate", "Private key"))
+                warning = _deploy_check_cert(cert, key, domain)
+                if warning:
+                    _w(f" {A.YEL}Warning: {warning}{A.RST}\n")
+                    if not _deploy_yes("Use it anyway?"):
+                        continue
+            return cert, key
+        except ValueError as e:
+            _w(f" {A.RED}{_clean(str(e))}{A.RST}\n")
 
-        if security == "reality" and protocol == "vmess":
+
+def _tui_deploy_add_config(ds: "DeployState"):
+    """Ask for one config and add it to ds."""
+    protocol = _deploy_menu("Protocol", [
+        ("vless", f"VLESS {A.GRN}(recommended){A.RST}"), ("vmess", "VMess")])
+    security = _deploy_menu("Security", [
+        ("reality", f"REALITY (no certs needed) {A.GRN}(recommended){A.RST}"),
+        ("tls", "TLS (needs domain + certificate)"),
+        ("none", "None (no encryption)")])
+    if security == "reality":
+        if protocol == "vmess":
             _w(f" {A.YEL}REALITY requires VLESS. Switching to VLESS.{A.RST}\n")
             protocol = "vless"
+        transports = [("tcp", f"TCP (+ XTLS Vision) {A.GRN}(recommended for REALITY){A.RST}"),
+                      ("grpc", "gRPC"), ("xhttp", "XHTTP")]
+    else:
+        transports = [("tcp", "TCP"), ("ws", f"WebSocket {A.GRN}(CDN-compatible){A.RST}"),
+                      ("grpc", f"gRPC {A.GRN}(CDN-compatible){A.RST}"),
+                      ("xhttp", f"XHTTP {A.GRN}(CDN-compatible){A.RST}")]
+    transport = _deploy_menu("Transport", transports)
 
-        # Transport
-        _w(f"\n {A.BOLD}Transport:{A.RST}\n")
-        if security == "reality":
-            _w(f"  {A.CYN}1{A.RST}. TCP (+ XTLS Vision) {A.GRN}(recommended for REALITY){A.RST}\n")
-            _w(f"  {A.CYN}2{A.RST}. gRPC\n")
-            _w(f"  {A.CYN}3{A.RST}. H2\n")
-        else:
-            _w(f"  {A.CYN}1{A.RST}. TCP\n")
-            _w(f"  {A.CYN}2{A.RST}. WebSocket {A.GRN}(CDN-compatible){A.RST}\n")
-            _w(f"  {A.CYN}3{A.RST}. gRPC {A.GRN}(CDN-compatible){A.RST}\n")
-            _w(f"  {A.CYN}4{A.RST}. H2\n")
-            _w(f"  {A.CYN}5{A.RST}. XHTTP {A.GRN}(CDN-compatible){A.RST}\n")
-        _w(f" Choice [1]: ")
-        _fl()
-        try:
-            trans_choice = input().strip() or "1"
-        except (EOFError, KeyboardInterrupt, OSError):
-            break
-        if security == "reality":
-            transport = {"1": "tcp", "2": "grpc", "3": "h2"}.get(trans_choice, "tcp")
-        else:
-            transport = {"1": "tcp", "2": "ws", "3": "grpc", "4": "h2", "5": "xhttp"}.get(trans_choice, "tcp")
+    want = ds.parsed_configs[-1]["port"] + 1 if ds.parsed_configs else 443
+    port = _deploy_next_port(want, ds)
+    if port != want and want <= 65535:
+        _w(f"\n {A.YEL}Port {want} is already in use.{A.RST}")
+    port = _deploy_ask(f"\n {A.BOLD}Port [{port}]:{A.RST}", str(port), lambda text: _deploy_port(text, ds))
 
-        # Port
-        if config_num == 0:
-            _w(f"\n {A.BOLD}Port [443]:{A.RST} ")
-            _fl()
-            try:
-                port_input = input().strip() or "443"
-            except (EOFError, KeyboardInterrupt, OSError):
-                break
-            try:
-                port = int(port_input)
-                if not (1 <= port <= 65535):
-                    port = 443
-            except ValueError:
-                port = 443
-            ds.listen_port = port
+    # A second config of the same kind reuses domain and certificate
+    sni = next((p["sni"] for p in ds.parsed_configs if p["security"] == security), "")
+    if sni:
+        _w(f"\n {A.DIM}Domain: {sni} (reusing){A.RST}\n")
+    while security == "reality" and not sni:
+        sni = _deploy_ask(f"\n {A.BOLD}REALITY dest domain [{DEPLOY_REALITY_DEST}]:{A.RST}",
+                          DEPLOY_REALITY_DEST, _deploy_hostname)
+        why = _deploy_dest_problem(sni)
+        if why:
+            _w(f" {A.YEL}Warning: {_clean(why)}.{A.RST}\n")
+            if not _deploy_yes("Use it anyway?"):
+                sni = ""
+    if security == "tls" and not sni:
+        sni = _deploy_ask(f"\n {A.BOLD}Domain for TLS certificate:{A.RST}", "", _deploy_hostname)
+        ds.certs[sni] = _tui_deploy_cert(sni)
 
-            # Check if port is free
-            if not deploy_check_port(port):
-                _w(f" {A.YEL}Warning: port {port} is already in use by another process{A.RST}\n")
-                _w(f" {A.CYN}Continue anyway? [y/N]:{A.RST} ")
-                _fl()
-                try:
-                    _pc = input().strip().lower()
-                except (EOFError, KeyboardInterrupt, OSError):
-                    break
-                if _pc not in ("y", "yes"):
-                    break
-        else:
-            port = ds.listen_port + config_num
-            _w(f"\n {A.DIM}Port: {port}{A.RST}\n")
-
-        # SNI / domain
-        sni = ""
-        if security == "reality":
-            if _saved_reality_sni and config_num > 0:
-                sni = _saved_reality_sni
-                _w(f"\n {A.DIM}REALITY dest: {sni} (reusing){A.RST}\n")
-            else:
-                _w(f"\n {A.BOLD}REALITY dest domain [www.google.com]:{A.RST} ")
-                _fl()
-                try:
-                    sni = input().strip() or "www.google.com"
-                except (EOFError, KeyboardInterrupt, OSError):
-                    break
-                _saved_reality_sni = sni
-        elif security == "tls":
-            if _saved_tls_sni and config_num > 0:
-                sni = _saved_tls_sni
-                _w(f"\n {A.DIM}TLS domain: {sni} (reusing){A.RST}\n")
-            else:
-                _w(f"\n {A.BOLD}Domain for TLS certificate:{A.RST} ")
-                _fl()
-                try:
-                    sni = input().strip()
-                except (EOFError, KeyboardInterrupt, OSError):
-                    break
-                if not sni:
-                    _w(f" {A.RED}Domain required for TLS.{A.RST}\n")
-                    _fl()
-                    time.sleep(1)
-                    break
-                _saved_tls_sni = sni
-                ds.tls_domain = sni
-
-        # Generate UUID
-        uuid_val = deploy_generate_uuid()
-        _w(f"\n {A.DIM}Generated UUID: {uuid_val}{A.RST}\n")
-
-        # Generate REALITY keys (once)
-        if security == "reality" and not _reality_done:
-            _w(f" {A.DIM}Generating REALITY keys...{A.RST}")
-            _fl()
-            xray_bin = xray_find_binary() or ""
-            if not xray_bin:
-                _w(f" {A.YEL}installing Xray first...{A.RST}")
-                _fl()
-                xray_bin = xray_install() or ""
-            if not xray_bin:
-                _w(f" {A.RED}Failed to install Xray.{A.RST}\n")
-                _fl()
-                time.sleep(2)
-                break
-            priv, pub = deploy_generate_reality_keys(xray_bin)
-            if not priv or not pub:
-                _w(f" {A.RED}Key generation failed.{A.RST}\n")
-                _fl()
-                time.sleep(2)
-                break
-            ds.reality_private_key = priv
-            ds.reality_public_key = pub
-            ds.reality_short_id = deploy_generate_short_id()
-            _w(f" {A.GRN}OK{A.RST}\n")
-            _reality_done = True
-        elif security == "reality":
-            _w(f" {A.DIM}Reusing REALITY keys{A.RST}\n")
-
-        # Handle TLS certs (once)
-        if security == "tls" and not _tls_done:
-            _tmp_parsed = {"security": "tls", "sni": sni, "host": sni}
-            if not _tui_deploy_handle_security(_tmp_parsed, ds):
-                break
-            _tls_done = True
-        elif security == "tls":
-            _w(f" {A.DIM}Reusing TLS certificate{A.RST}\n")
-
-        # Build this config
-        parsed = deploy_fresh_config(protocol, transport, security, port, uuid_val, sni, ds)
-        parsed["port"] = port
-        ds.parsed_configs.append(parsed)
-        config_num += 1
-
-        _w(f"\n {A.GRN}Config #{config_num} added: {protocol}/{transport}/{security} on port {port}{A.RST}\n")
-        _w(f"\n {A.CYN}Add another config? [y/N]:{A.RST} ")
-        _fl()
-        try:
-            again = input().strip().lower()
-        except (EOFError, KeyboardInterrupt, OSError):
-            break
-        if again not in ("y", "yes"):
-            break
-
-    if not ds.parsed_configs:
-        return None
-    build_server_config(ds)
-    return ds
-
-
-def _tui_deploy_from_uri(ds: "DeployState") -> Optional["DeployState"]:
-    """Deploy from an existing VLESS/VMess URI."""
-    _w(f"\n {A.BOLD}Paste VLESS/VMess URI:{A.RST}\n ")
-    _fl()
-    try:
-        uri = input().strip()
-    except (EOFError, KeyboardInterrupt, OSError):
-        return None
-
-    parsed = parse_vless_full(uri) or parse_vmess_full(uri)
-    if not parsed:
-        _w(f" {A.RED}Invalid VLESS/VMess URI.{A.RST}\n")
-        _fl()
-        time.sleep(1)
-        return None
-
-    ds.source_uris = [uri]
-    ds.parsed_configs = [parsed]
-
-    if not _tui_deploy_detect_ip(ds):
-        return None
-
-    try:
-        ds.listen_port = int(parsed.get("port", 443))
-    except (ValueError, TypeError):
-        ds.listen_port = 443
-    if not (1 <= ds.listen_port <= 65535):
-        ds.listen_port = 443
-    _w(f" {A.BOLD}Port [{ds.listen_port}]:{A.RST} ")
-    _fl()
-    try:
-        port_in = input().strip()
-    except (EOFError, KeyboardInterrupt, OSError):
-        return None
-    if port_in:
-        try:
-            pv = int(port_in)
-            if 1 <= pv <= 65535:
-                ds.listen_port = pv
-        except ValueError:
-            pass
-
-    # Reject VMess + REALITY (not supported by Xray)
-    if parsed.get("protocol") == "vmess" and parsed.get("security") == "reality":
-        _w(f" {A.RED}VMess + REALITY is not supported. Use VLESS instead.{A.RST}\n")
-        _fl()
-        time.sleep(2)
-        return None
-
-    if not _tui_deploy_handle_security(parsed, ds):
-        return None
-
-    parsed["address"] = ds.server_ip
-    build_server_config(ds)
-    return ds
-
-
-def _tui_deploy_from_file(ds: "DeployState") -> Optional["DeployState"]:
-    """Deploy from a file of URIs."""
-    _w(f" {A.CYN}File path:{A.RST} ")
-    _fl()
-    try:
-        path = input().strip()
-    except (EOFError, KeyboardInterrupt, OSError):
-        return None
-    if not os.path.isfile(path):
-        _w(f" {A.RED}File not found.{A.RST}\n")
-        _fl()
-        time.sleep(1)
-        return None
-
-    configs = load_input(path)
-    if not configs:
-        _w(f" {A.RED}No valid configs found.{A.RST}\n")
-        _fl()
-        time.sleep(1)
-        return None
-
-    for c in configs:
-        if c.original_uri:
-            parsed = parse_vless_full(c.original_uri) or parse_vmess_full(c.original_uri)
-            if parsed:
-                ds.source_uris.append(c.original_uri)
-                ds.parsed_configs.append(parsed)
-
-    if not ds.parsed_configs:
-        _w(f" {A.RED}No parseable VLESS/VMess URIs in file.{A.RST}\n")
-        _fl()
-        time.sleep(1)
-        return None
-
-    _w(f" {A.GRN}Found {len(ds.parsed_configs)} config(s){A.RST}\n")
-
-    if not _tui_deploy_detect_ip(ds):
-        return None
-
-    try:
-        ds.listen_port = int(ds.parsed_configs[0].get("port", 443))
-    except (ValueError, TypeError):
-        ds.listen_port = 443
-    if not (1 <= ds.listen_port <= 65535):
-        ds.listen_port = 443
-    _w(f" {A.BOLD}Port [{ds.listen_port}]:{A.RST} ")
-    _fl()
-    try:
-        port_in = input().strip()
-    except (EOFError, KeyboardInterrupt, OSError):
-        return None
-    if port_in:
-        try:
-            pv = int(port_in)
-            if 1 <= pv <= 65535:
-                ds.listen_port = pv
-        except ValueError:
-            pass
-
-    # Filter out VMess + REALITY (not supported) -- keep source_uris in sync
-    paired = [(u, p) for u, p in zip(ds.source_uris, ds.parsed_configs)
-              if not (p.get("protocol") == "vmess" and p.get("security") == "reality")]
-    skipped = len(ds.parsed_configs) - len(paired)
-    if skipped:
-        _w(f" {A.YEL}Skipped {skipped} VMess+REALITY config(s) (not supported){A.RST}\n")
-    if not paired:
-        _w(f" {A.RED}No valid configs after filtering.{A.RST}\n")
-        _fl()
-        time.sleep(1)
-        return None
-    ds.source_uris = [u for u, _ in paired]
-    ds.parsed_configs = [p for _, p in paired]
-
-    # Warn about mixed security types
-    sec_types = set(p.get("security", "none") for p in ds.parsed_configs)
-    if len(sec_types) > 1:
-        _w(f" {A.YEL}Warning: mixed security types ({', '.join(sec_types)}). "
-           f"Keys/certs configured for first config only.{A.RST}\n")
-        _fl()
-
-    if not _tui_deploy_handle_security(ds.parsed_configs[0], ds):
-        return None
-
-    for p in ds.parsed_configs:
-        p["address"] = ds.server_ip
-
-    build_server_config(ds)
-    return ds
+    parsed, notes = _deploy_prepare(deploy_fresh_config(
+        protocol, transport, security, port, deploy_generate_uuid(), sni))
+    ds.parsed_configs.append(parsed)
+    for note in notes:
+        _w(f" {A.YEL}{note}{A.RST}\n")
+    _w(f"\n {A.GRN}Config #{len(ds.parsed_configs)} added: {parsed['protocol']}/{transport}/{security} "
+       f"on port {port}{A.RST}\n\n")
 
 
 def tui_deploy_input() -> Optional["DeployState"]:
@@ -7248,753 +6757,677 @@ def tui_deploy_input() -> Optional["DeployState"]:
     ok, err = deploy_check_prerequisites()
     if not ok:
         _w(f" {A.RED}ERROR: {err}{A.RST}\n")
-        _fl()
-        time.sleep(3)
+        if _is_tty():
+            _pause()
         return None
 
     ds = DeployState()
+    try:
+        replaced, ds.own_ports = _deploy_existing()
+        if replaced:
+            _w(f" {A.YEL}This server already has {replaced}{A.RST}\n"
+               " A new deploy replaces it: its client links stop working (a backup is kept).\n"
+               " To keep it and add to it, use the Connection Manager instead.\n")
+            if not _deploy_yes("Replace it?"):
+                _w(f" {A.DIM}Cancelled. Nothing was changed.{A.RST}\n")
+                return None
+        _w(f"\n {A.DIM}Detecting server IP...{A.RST}")
+        _fl()
+        found = deploy_detect_server_ip()
+        _w(f" {A.GRN}{found}{A.RST}\n" if found else f" {A.YEL}could not detect{A.RST}\n")
+        ds.server_ip = _deploy_ask(f" {A.BOLD}Server IP or domain [{found or 'enter manually'}]:{A.RST}",
+                                   found, _deploy_address)
+        while True:
+            _tui_deploy_add_config(ds)
+            if not _deploy_yes("Add another config?"):
+                return ds
+            _w(f"\n {A.BOLD}{A.CYN}── Config #{len(ds.parsed_configs) + 1} ──{A.RST}\n")
+    except (EOFError, KeyboardInterrupt, OSError):
+        _w(f"\n {A.YEL}Cancelled. Nothing was deployed.{A.RST}\n")
+        return None
 
-    ds.fresh_mode = True
-    return _tui_deploy_fresh_wizard(ds)
 
-
-async def _tui_run_deploy(args, preloaded_uri: str = ""):
-    """Run the deploy flow inside TUI."""
-    if preloaded_uri:
-        ds = DeployState()
-        parsed = parse_vless_full(preloaded_uri) or parse_vmess_full(preloaded_uri)
-        if parsed:
-            ds.source_uris = [preloaded_uri]
-            ds.parsed_configs = [parsed]
-            _w(A.SHOW)
-            _w(f"\n {A.BOLD}{A.CYN}Deploy Xray Server{A.RST}\n")
-            _w(f" {A.DIM}Deploying best config from xray test.{A.RST}\n")
-            ok, err = deploy_check_prerequisites()
-            if not ok:
-                _w(f" {A.RED}ERROR: {err}{A.RST}\n")
-                _fl()
-                time.sleep(3)
-                return
-            if not _tui_deploy_detect_ip(ds):
-                return
-            try:
-                ds.listen_port = int(parsed.get("port", 443))
-            except (ValueError, TypeError):
-                ds.listen_port = 443
-            if not (1 <= ds.listen_port <= 65535):
-                ds.listen_port = 443
-            if not deploy_check_port(ds.listen_port):
-                _w(f" {A.YEL}Warning: port {ds.listen_port} is already in use{A.RST}\n")
-                _w(f" {A.CYN}Continue anyway? [y/N]:{A.RST} ")
-                _fl()
-                try:
-                    _pc = input().strip().lower()
-                except (EOFError, KeyboardInterrupt, OSError):
-                    return
-                if _pc not in ("y", "yes"):
-                    return
-            if parsed.get("protocol") == "vmess" and parsed.get("security") == "reality":
-                _w(f" {A.RED}VMess + REALITY is not supported.{A.RST}\n")
-                _fl()
-                time.sleep(2)
-                return
-            if not _tui_deploy_handle_security(parsed, ds):
-                return
-            parsed["address"] = ds.server_ip
-            build_server_config(ds)
-        else:
-            _w(f" {A.RED}Failed to parse config URI.{A.RST}\n")
-            _fl()
-            time.sleep(2)
-            return
-    else:
-        ds = tui_deploy_input()
+async def _tui_run_deploy(args) -> bool:
+    """Run the deploy flow inside TUI. Returns True if the server is running."""
+    ds = tui_deploy_input()
     if ds is None:
-        return
+        return False
 
-    _w(A.SHOW)
     _w(f"\n {A.BOLD}{A.CYN}Deploying Xray Server{A.RST}\n")
     _w(f" {A.DIM}{'=' * 50}{A.RST}\n\n")
 
     def tui_print(msg):
-        _w(f"{msg}\n")
+        _w(f"{_clean(msg)}\n")
         _fl()
 
-    success = deploy_run_pipeline(ds, tui_print)
+    try:
+        success = deploy_run_pipeline(ds, tui_print)
+    except KeyboardInterrupt:  # _apply_server_config has restored the old state
+        success, ds.error = False, "cancelled"
+    if not success:
+        _w(f"\n {A.RED}Deploy failed: {_clean(ds.error)}{A.RST}\n")
+        if _is_tty():
+            _pause()
+        return False
 
-    if success:
-        _w(f"\n {A.GRN}{'=' * 50}{A.RST}\n")
-        _w(f" {A.BOLD}{A.GRN}Deploy successful!{A.RST}\n")
-        _w(f" {A.GRN}{'=' * 50}{A.RST}\n\n")
-        _w(f" {A.BOLD}Server:{A.RST} {ds.server_ip}:{ds.listen_port}\n")
-        _w(f" {A.BOLD}Config:{A.RST} {DEPLOY_XRAY_CONFIG}\n")
-        _w(f" {A.BOLD}Status:{A.RST} systemctl status xray\n\n")
-
+    def show_uris():
         _w(f" {A.BOLD}{A.CYN}Client URIs (paste into v2rayNG / Nekobox / Hiddify):{A.RST}\n\n")
         for uri in ds.client_uris:
             _w(f" {A.GRN}{uri}{A.RST}\n\n")
-
-        save_path = deploy_save_results(ds)
-        if save_path:
-            _w(f" {A.DIM}Saved to: {save_path}{A.RST}\n")
-        else:
-            _w(f" {A.RED}Could not save deploy results.{A.RST}\n")
-    else:
-        _w(f"\n {A.RED}Deploy failed: {ds.error}{A.RST}\n")
-        _w(f"\n {A.DIM}Press any key to continue...{A.RST}\n")
+        _w(f" {A.DIM}Saved to: {save_path}{A.RST}\n" if save_path
+           else f" {A.RED}Could not save deploy results.{A.RST}\n")
         _fl()
-        _read_key_blocking()
-        return
+
+    ports = ", ".join(str(p["port"]) for p in ds.parsed_configs)
+    save_path = deploy_save_results(ds)
+    _w(f"\n {A.GRN}{'=' * 50}{A.RST}\n")
+    _w(f" {A.BOLD}{A.GRN}Deploy successful!{A.RST}\n")
+    _w(f" {A.GRN}{'=' * 50}{A.RST}\n\n")
+    _w(f" {A.BOLD}Server:{A.RST} {ds.server_ip}  {A.BOLD}Port:{A.RST} {ports}\n")
+    _w(f" {A.BOLD}Config:{A.RST} {DEPLOY_XRAY_CONFIG}\n")
+    _w(f" {A.BOLD}Status:{A.RST} systemctl status xray\n")
+    _w(f" {A.DIM}If clients cannot connect, open the port in the firewall of the server and of your provider.{A.RST}\n\n")
+    show_uris()
 
     # Post-deploy interactive menu
-    while True:
+    while _is_tty():
         _w(f"\n {A.CYN}[V]{A.RST} View configs/URIs  ")
         _w(f"{A.CYN}[M]{A.RST} Connection Manager  ")
         _w(f"{A.CYN}[Q]{A.RST} Back to menu\n")
-        _w(f" Choice: ")
+        _w(" Choice: ")
         _fl()
         post_key = _read_key_blocking()
-        if isinstance(post_key, str):
-            post_key = post_key.lower()
         if post_key in ("q", "esc", "ctrl-c", "b"):
             break
-        elif post_key == "v":
-            _w(f"\n {A.BOLD}{A.CYN}Client URIs:{A.RST}\n\n")
-            for uri in ds.client_uris:
-                _w(f" {A.GRN}{uri}{A.RST}\n\n")
-            if save_path:
-                _w(f" {A.DIM}Saved to: {save_path}{A.RST}\n")
-            _fl()
+        if post_key == "v":
+            _w("\n\n")
+            show_uris()
         elif post_key == "m":
             await _tui_connection_manager(args)
             break
+    return True
 
 
 # ─── Uninstall ─────────────────────────────────────────────────────────────────
 
+# sha256 of the unit file that cfray 1.1 and 1.2 wrote; they left no other mark
+_OLD_UNIT_SHA256 = "eb0dddd185d42f7177cc3eb60c8e1349cdc84388eff3d2699934d20e0a3ba731"
 
-def _uninstall_all() -> Tuple[bool, str]:
-    """Remove everything cfray installed on this system."""
-    _out: list = []
-    _had_errors = False
 
-    def _log(msg: str):
-        _out.append(msg)
-        print(f"  {msg}")
+def _uninstall_find_server() -> Tuple[List[str], List[str], List[str]]:
+    """Look for an xray server on this machine.
 
-    def _log_err(msg: str):
-        nonlocal _had_errors
-        _had_errors = True
-        _out.append(msg)
-        print(f"  ERROR: {msg}")
+    Returns (files that cfray created, other files there, certbot domains)."""
+    import hashlib
 
-    if sys.platform in ("win32", "darwin"):
-        if os.path.isdir(XRAY_HOME):
-            shutil.rmtree(XRAY_HOME, ignore_errors=True)
-            if os.path.isdir(XRAY_HOME):
-                _log_err(f"Could not fully remove {XRAY_HOME}")
-            else:
-                _log(f"Removed {XRAY_HOME}")
-        else:
-            _log("Nothing to remove (no local cfray directory)")
-        return not _had_errors, "; ".join(_out)
-
-    # --- 1. Stop xray service ---
-    for action in ["stop", "disable"]:
+    def read(path: str) -> str:
         try:
-            subprocess.run(["systemctl", action, "xray"],
-                           capture_output=True, text=True, timeout=15)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    _log("Stopped and disabled xray service")
+            return _read_text(path)
+        except OSError:
+            return ""
 
-    # --- 2. Remove xray server files ---
-    _removed = []
-    for path in [DEPLOY_XRAY_SERVICE, DEPLOY_XRAY_BIN]:
-        if os.path.isfile(path):
-            try:
-                os.remove(path)
-                _removed.append(path)
-            except OSError:
-                _log_err(f"Could not remove {path}")
-    for dpath in [DEPLOY_XRAY_CONFIG_DIR, DEPLOY_XRAY_SHARE]:
-        if os.path.isdir(dpath):
-            shutil.rmtree(dpath, ignore_errors=True)
-            if os.path.isdir(dpath):
-                _log_err(f"Could not fully remove {dpath}")
-            else:
-                _removed.append(dpath)
-    if _removed:
-        _log(f"Removed xray server: {', '.join(os.path.basename(p) for p in _removed)}")
-    elif not _had_errors:
-        _log("No xray server files found")
-
-    # --- 3. Reload systemd ---
     try:
-        subprocess.run(["systemctl", "daemon-reload"],
-                       capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        pass
+        marker = json.loads(read(DEPLOY_MARKER) or "{}")
+    except ValueError:
+        marker = {}
+    if not isinstance(marker, dict):
+        marker = {}
 
-    # --- 4. Remove local client dir (~/.cfray/) ---
-    if os.path.isdir(XRAY_HOME):
-        shutil.rmtree(XRAY_HOME, ignore_errors=True)
-        if os.path.isdir(XRAY_HOME):
-            _log_err(f"Could not fully remove {XRAY_HOME}")
-        else:
-            _log(f"Removed {XRAY_HOME}")
+    def paths(name: str) -> List[str]:
+        value = marker.get(name)
+        return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    unit = read(DEPLOY_XRAY_SERVICE)
+    unit_ours = (unit.startswith("# Managed by cfray")
+                 or hashlib.sha256(unit.strip().encode()).hexdigest() == _OLD_UNIT_SHA256)
+    if os.path.lexists(DEPLOY_XRAY_SERVICE) and not unit_ours:
+        created = []  # whoever wrote this unit uses the binary and the config now
     else:
-        _log(f"No local directory at {XRAY_HOME}")
+        created = [p for p in paths("created") if os.path.isabs(p) and p != DEPLOY_XRAY_SERVICE]
+        if unit_ours and not created:
+            created = [DEPLOY_XRAY_BIN, DEPLOY_XRAY_CONFIG, DEPLOY_XRAY_SHARE]
+        if DEPLOY_XRAY_SHARE in created:
+            created += [os.path.join(DEPLOY_XRAY_SHARE, f) for f in ("geoip.dat", "geosite.dat")]
+        if created:
+            created += [DEPLOY_XRAY_CONFIG + ".tmp", os.path.realpath(DEPLOY_XRAY_CONFIG) + ".cfray-new.json"]
+        # Last: if something before them fails, the next run still knows whose it is
+        created += [DEPLOY_MARKER] + ([DEPLOY_XRAY_SERVICE] if unit_ours else [])
+    ours = [p for p in dict.fromkeys(created) if os.path.lexists(p) and (os.path.islink(p) or not os.path.isdir(p))]
 
-    return not _had_errors, "; ".join(_out)
+    others = [DEPLOY_XRAY_BIN, DEPLOY_XRAY_SERVICE, DEPLOY_XRAY_SERVICE + ".d"]
+    for folder in (DEPLOY_XRAY_CONFIG_DIR, DEPLOY_XRAY_SHARE):
+        with contextlib.suppress(OSError):
+            others += [os.path.join(folder, f) for f in sorted(os.listdir(folder))]
+    others = [p for p in others if os.path.lexists(p) and p not in ours]
+    return ours, others, paths("certbot_domains") if ours else []
+
+
+def _uninstall_all(assume_yes: bool = False, interactive: bool = True) -> Tuple[bool, str]:
+    """Remove what cfray installed on this system. Returns (success, report)."""
+    ours: List[str] = []
+    others: List[str] = []
+    domains: List[str] = []
+    if sys.platform == "linux":
+        ours, others, domains = _uninstall_find_server()
+    foreign = not ours and any(p in others for p in (DEPLOY_XRAY_BIN, DEPLOY_XRAY_SERVICE, DEPLOY_XRAY_CONFIG))
+    need_root = bool(ours or foreign) and sys.platform == "linux" and os.geteuid() != 0
+    if need_root:
+        ours = []
+    home = [XRAY_HOME] if os.path.lexists(XRAY_HOME) else []
+
+    stays = []
+    if need_root:
+        stays.append("The Xray server on this machine (removing it needs root: sudo python3 scanner.py --uninstall)")
+    elif foreign:
+        stays.append("An Xray server that cfray did not install, or that something else manages now:")
+    if not need_root:
+        stays += [f"  {_clean(p)}" + (" (backups of older files)" if p == DEPLOY_XRAY_BACKUP_DIR else "") for p in others]
+    if domains or (ours and os.path.isdir("/etc/letsencrypt/live")):
+        stays.append("  certbot and the certificates in /etc/letsencrypt")
+        stays += [f"    (to delete one: certbot delete --cert-name {_clean(d)})" for d in domains]
+    if os.path.isdir(RESULTS_DIR):
+        stays.append(f"  {os.path.abspath(RESULTS_DIR)} (results and saved links)")
+    kept = "\nNot removed:\n" + "\n".join(stays) if stays else ""
+
+    if not ours and not home:
+        return not (foreign or need_root), "Nothing of cfray to remove." + kept
+    if not assume_yes:
+        if not interactive or not _is_tty():
+            return False, "Nothing was removed. To uninstall without a question, add --yes."
+        _w(f"\n {A.BOLD}This will be deleted:{A.RST}\n")
+        for p in ours + home:
+            _w(f"   {_clean(p)}\n")
+        if ours:
+            _w(f" {A.YEL}The xray service stops and its users are disconnected.{A.RST}\n")
+        _w("".join(f" {ln}\n" for ln in kept.splitlines()))
+        _w(f"\n {A.RED}Type 'uninstall' to confirm:{A.RST} ")
+        _fl()
+        try:
+            answer = _ask().lower()
+        except (EOFError, KeyboardInterrupt, OSError):
+            answer = ""
+        if answer != "uninstall":
+            return False, "Cancelled. Nothing was removed."
+
+    errors = []
+    if ours:
+        had_unit = os.path.lexists(DEPLOY_XRAY_SERVICE)
+        _systemctl("stop", "xray")
+        state = _systemctl("is-active", "xray")[1]
+        if state in ("active", "activating", "deactivating", "reloading"):
+            return False, f"Could not stop the xray service (it is {state}). Nothing was removed."
+        disabled, out = _systemctl("disable", "xray")
+    removed = []
+    for p in ours + home:
+        if errors and p in (DEPLOY_MARKER, DEPLOY_XRAY_SERVICE):
+            continue
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.remove(p)
+            removed.append(p)
+        except OSError as e:
+            errors.append(f"{_clean(p)}: {e.strerror or e}")
+    if ours:
+        if had_unit and not disabled:
+            errors.append(f"systemctl disable xray: {_clean(out)}")
+        for folder in (DEPLOY_XRAY_BACKUP_DIR, DEPLOY_XRAY_CONFIG_DIR, DEPLOY_XRAY_SHARE):
+            with contextlib.suppress(OSError):
+                os.rmdir(folder)  # only when it is empty
+        if DEPLOY_XRAY_SERVICE in removed:
+            _systemctl("daemon-reload")
+            _systemctl("reset-failed", "xray")
+
+    report = "Stopped the xray service.\n" if ours else ""
+    if removed:
+        report += "Removed:\n" + "\n".join(f"  {_clean(p)}" for p in removed)
+    if errors:
+        report += "\nCould NOT finish:\n" + "\n".join(f"  {e}" for e in errors)
+    return not errors, (report + kept).strip()
 
 
 # ─── Connection Manager (Direct JSON mode) ───────────────────────────────────
 
 
+def _cm_change(edit) -> Tuple[bool, str]:
+    """Run edit(inbounds) on the config as it is on disk now, and make the result live.
+
+    The screen may be old by the time a key is pressed. *edit* returns why the
+    change is not possible, or ''. Returns (success, message)."""
+    config, error = _read_server_config()
+    if error:
+        return False, error
+    if config is None:
+        config = build_server_config(DeployState())
+    if config.get("inbounds") is None:
+        config["inbounds"] = []
+    if not isinstance(config["inbounds"], list):
+        return False, f'"inbounds" in {DEPLOY_XRAY_CONFIG} is not a list'
+    error = edit(config["inbounds"])
+    if error:
+        return False, error
+    if not config.get("outbounds"):
+        config["outbounds"] = [{"tag": "direct", "protocol": "freedom"}]
+    ok, msg, _ = _apply_server_config(config)
+    return ok, msg
+
+
+def _cm_port_problem(port: int, inbounds: list) -> str:
+    """Why a new inbound cannot use this port, or ''."""
+    for ib in inbounds:
+        if not isinstance(ib, dict) or _cm_text(ib.get("listen")).startswith(("/", "@")):
+            continue
+        if any(lo <= port <= hi for lo, hi in _cm_ports(ib)):
+            return f"Port {port} already belongs to another inbound."
+    return ""
+
+
+def _cm_tls_problem(cert: str, key: str, domain: str = "") -> str:
+    """What is wrong with a certificate, or ''. With *domain*: would a client accept it?"""
+    for path in (cert, key):
+        if not os.path.isfile(path):
+            return f"File not found: {path}"
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        server.load_cert_chain(cert, key, password=lambda: "")
+    except (OSError, ValueError) as e:
+        return f"These files are not a PEM certificate and its unencrypted key: {e}"
+    if domain:
+        # A TLS handshake in memory; the client side checks the chain, the name and the date
+        to_client, to_server = ssl.MemoryBIO(), ssl.MemoryBIO()
+        client = _ssl_context(True).wrap_bio(to_client, to_server, server_hostname=domain)
+        peer = server.wrap_bio(to_server, to_client, server_side=True)
+        for side in (client, peer, client):
+            try:
+                side.do_handshake()
+            except ssl.SSLWantReadError:
+                pass
+            except (OSError, ValueError) as e:
+                why = str(getattr(e, "verify_message", "") or e)
+                return why + (" (use the full chain file)" if "local issuer" in why else "")
+    return ""
+
+
+def _cm_input(label: str, default: str = "") -> str:
+    """Ask for one line. Raises EOFError/KeyboardInterrupt/OSError on cancel."""
+    _w(f" {label}{f' [{default}]' if default else ''}: ")
+    _fl()
+    return _ask() or default
+
+
+def _cm_choose(title: str, options: List[Tuple[str, str]]) -> str:
+    """Numbered menu of (value, label); Enter takes the first. Cancel raises, as in _cm_input."""
+    _w("\n")
+    for n, (_, label) in enumerate(options, 1):
+        _w(f"  {A.CYN}{n}{A.RST}. {label}\n")
+    while True:
+        answer = _cm_input(title, "1")
+        if answer in [str(n) for n in range(1, len(options) + 1)]:
+            return options[int(answer) - 1][0]
+        _w(f" {A.RED}Enter a number from 1 to {len(options)}.{A.RST}\n")
+
+
+def _cm_ask_domain(label: str, default: str) -> str:
+    while True:
+        domain = _clean_worker_host(_cm_input(label, default))
+        if domain:
+            return domain
+        _w(f" {A.RED}Enter a domain name, for example vpn.example.com{A.RST}\n")
+
+
+def _cm_add_wizard(inbounds: list) -> dict:
+    """Ask for a new inbound and build it. Cancel raises, as in _cm_input."""
+    _w(f"\n {A.BOLD}{A.CYN}Add New Inbound{A.RST}  {A.DIM}(Ctrl+C cancels){A.RST}\n")
+    protocol = _cm_choose("Protocol", [("vless", "VLESS"), ("vmess", "VMess")])
+    while True:
+        text = _cm_input("Port", "443")
+        port = int(text) if re.fullmatch(r"[0-9]{1,5}", text) else 0
+        problem = "Enter a port from 1 to 65535." if not 1 <= port <= 65535 else _cm_port_problem(port, inbounds)
+        if not problem and not deploy_check_port(port):
+            problem = f"Port {port} is already in use on this machine."
+        if not problem:
+            break
+        _w(f" {A.RED}{problem}{A.RST}\n")
+    transport = _cm_choose("Transport", [
+        ("tcp", "TCP"), ("ws", "WebSocket (ws)"), ("xhttp", "XHTTP (xhttp)"), ("grpc", "gRPC")])
+    options = [("reality", "REALITY (no domain or certificate needed)"),
+               ("tls", "TLS (needs a domain and its certificate)"), ("none", "None")]
+    if transport == "ws":  # Xray refuses REALITY with WebSocket
+        options = options[1:]
+    security = _cm_choose("Security", options)
+    if protocol == "vmess" and security == "reality":
+        _w(f" {A.YEL}VMess links cannot carry REALITY. Using VLESS instead.{A.RST}\n")
+        protocol = "vless"
+    elif protocol == "vless" and security == "none":
+        _w(f" {A.YEL}Xray clients refuse VLESS without TLS on a public server. Using VMess instead.{A.RST}\n")
+        protocol = "vmess"
+
+    client = {"id": deploy_generate_uuid()}
+    stream: dict = {"network": transport, "security": security}
+    if transport == "ws":
+        stream["wsSettings"] = {"path": "/ws"}
+    elif transport == "xhttp":
+        stream["xhttpSettings"] = {"path": "/xhttp"}
+    elif transport == "grpc":
+        stream["grpcSettings"] = {"serviceName": "grpc"}
+
+    if security == "reality":
+        private, public = deploy_generate_reality_keys()
+        if not private or not public:
+            raise ValueError("Could not create the REALITY keys.")
+        _w(f"\n {A.DIM}REALITY imitates another website: a big one with TLS 1.3 that is not blocked.{A.RST}\n")
+        site = _cm_ask_domain("Website", "www.google.com")
+        stream["realitySettings"] = {
+            "show": False, "dest": f"{site}:443", "xver": 0, "serverNames": [site],
+            "privateKey": private, "shortIds": [deploy_generate_short_id()],
+        }
+        if transport == "tcp":
+            client["flow"] = "xtls-rprx-vision"
+    elif security == "tls":
+        while True:
+            cert = os.path.abspath(os.path.expanduser(
+                _cm_input("Certificate file", os.path.join(DEPLOY_XRAY_CONFIG_DIR, "cert.pem"))))
+            key = os.path.abspath(os.path.expanduser(
+                _cm_input("Private key file", os.path.join(DEPLOY_XRAY_CONFIG_DIR, "key.pem"))))
+            problem = _cm_tls_problem(cert, key)
+            if not problem:
+                break
+            _w(f" {A.RED}{_clean(problem)}{A.RST}\n")
+        name = _clean_worker_host(_cm_tls_name({"certificates": [{"certificateFile": cert}]}))
+        while True:
+            domain = _cm_ask_domain("Domain of this certificate", name)
+            problem = _cm_tls_problem(cert, key, domain)
+            if not problem:
+                break
+            _w(f" {A.YEL}Clients will refuse this certificate for {domain}: {_clean(problem)}{A.RST}\n")
+            if _cm_input("Use it anyway? [y/N]").lower() in ("y", "yes"):
+                break
+        stream["tlsSettings"] = {
+            "serverName": domain,
+            "certificates": [{"certificateFile": cert, "keyFile": key}],
+        }
+        if transport == "ws":
+            stream["tlsSettings"]["alpn"] = ["http/1.1"]
+
+    settings: dict = {"clients": [client]}
+    if protocol == "vless":
+        settings["decryption"] = "none"
+    return {
+        "tag": f"inbound-{deploy_generate_uuid()[:8]}",
+        "port": port, "listen": "::", "protocol": protocol,
+        "settings": settings, "streamSettings": stream,
+        "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+    }
+
+
+def _cm_add_user(inbound: dict) -> Tuple[dict, str]:
+    """Add a user to an inbound (in memory). Returns (user, why not)."""
+    protocol = inbound.get("protocol")
+    if protocol not in ("vless", "vmess"):
+        return {}, "Users can be added only to VLESS and VMess inbounds."
+    if inbound.get("settings") is None:
+        inbound["settings"] = {}
+    settings = inbound["settings"]
+    if not isinstance(settings, dict):
+        return {}, 'The "settings" of this inbound are not an object.'
+    field = "users" if settings.get("users") and not settings.get("clients") else "clients"
+    if settings.get(field) is None:
+        settings[field] = []
+    if not isinstance(settings[field], list):
+        return {}, f'"{field}" of this inbound is not a list.'
+    user = {"id": deploy_generate_uuid()}
+    if protocol == "vless":
+        settings.setdefault("decryption", "none")
+        users = _cm_clients(inbound)
+        flow = next((f for f in (_cm_text(c.get("flow")) for c in users) if f), "")
+        stream = _cm_dict(inbound, "streamSettings")
+        if not users and stream.get("security") == "reality" and (
+                stream.get("network") or stream.get("method") or "tcp") in ("tcp", "raw"):
+            flow = "xtls-rprx-vision"
+        if flow:
+            user["flow"] = flow
+    settings[field].append(user)
+    return user, ""
+
+
+def _cm_ask_server_ip() -> str:
+    """Public address for the links; asks when it cannot be detected. '' if unknown."""
+    _w(f" {A.DIM}Detecting the server address...{A.RST}\n")
+    _fl()
+    address = deploy_detect_server_ip()
+    while not address:
+        text = _cm_input("Could not detect it. Public IP or domain of this server (Enter to skip)")
+        if not text:
+            break
+        try:
+            address = str(ipaddress.ip_address(text.strip("[]")))
+        except ValueError:
+            address = _clean_worker_host(text)
+    return address
+
+
+def _cm_print_links(inbound: dict, clients: List[dict], server_ip: str):
+    links, why = _cm_share_links(inbound, clients, server_ip)
+    if links and not server_ip:
+        links, why = [], "the server address is not known"
+    for link in links:
+        _w(f" {A.GRN}{_clean(link)}{A.RST}\n")
+    if why:
+        _w(f" {A.YEL}(no link: {why}){A.RST}\n")
+    elif inbound.get("protocol") == "vless" and "security=none" in links[0] and "encryption=" not in links[0]:
+        _w(f" {A.YEL}(Xray clients refuse VLESS without TLS when the address is a public IP){A.RST}\n")
+
+
 async def _tui_connection_manager(args):
-    """TUI for managing xray server configs and connections."""
-    if sys.platform in ("win32", "darwin"):
-        _w(A.SHOW)
-        _w(f"\n {A.RED}Connection Manager requires Linux (systemctl).{A.RST}\n")
-        _w(f" {A.DIM}Press any key...{A.RST}\n")
-        _fl()
-        _read_key_blocking()
+    """TUI for managing the xray server on this machine."""
+    why = ""
+    if sys.platform != "linux":
+        why = "The Connection Manager needs Linux with systemd."
+    elif os.geteuid() != 0:
+        why = "The Connection Manager needs root. Run with sudo: sudo python3 scanner.py"
+    elif not shutil.which("systemctl"):
+        why = "The Connection Manager needs systemd (systemctl was not found)."
+    if why:
+        _w(f"{A.SHOW}\n {A.RED}{why}{A.RST}\n")
+        _pause()
         return
 
-    _cm_server_ip = ""  # Cached; detected on first need
-
+    server_ip = ""  # detected on first use
+    top = 0         # first inbound on the screen
     while True:
-        # Direct JSON mode only
-        config = _read_server_config()
-        if config is not None:
-            ib_val = config.get("inbounds")
-            if not isinstance(ib_val, list):
-                ib_val = []
-                config["inbounds"] = ib_val
-            inbounds = ib_val
+        config, error = _read_server_config()
+        inbounds = (config or {}).get("inbounds") or []
+        if not isinstance(inbounds, list):
+            inbounds, error = [], f'"inbounds" in {DEPLOY_XRAY_CONFIG} is not a list'
+        inbounds = [ib for ib in inbounds if isinstance(ib, dict)]
+        total = len(inbounds)
+        state = _systemctl("is-active", "xray")[1]
+
+        cols, rows = term_size()
+        W = cols - 2
+        out: List[str] = []
+
+        def row(text: str):
+            out.append(f"{A.CYN}|{A.RST}{_fit(text, W)}{A.CYN}|{A.RST}")
+
+        keys = [("V", "View"), ("S", "Show URIs"), ("U", "Add user"), ("X", "Remove")] if total else []
+        keys += [] if error else [("A", "Add inbound")]
+        keys += [("R", "Restart xray"), ("L", "Logs"), ("D", "Uninstall"), ("B", "Back")]
+        footer = [" "]
+        for k, label in keys:
+            item = f" {A.CYN}[{k}]{A.RST} {label} "
+            if _vl(footer[-1]) + _vl(item) > W:
+                footer.append(" ")
+            footer[-1] += item
+
+        room = max(1, rows - len(footer) - 13)  # 9 fixed rows, 4 for the prompts below
+        top = max(0, min(top, total - room))
+        out.append(A.CYN + "=" * cols + A.RST)
+        row(f" {A.BOLD}{A.CYN}Connection Manager{A.RST}")
+        out.append(A.CYN + "=" * cols + A.RST)
+        row(f"  Xray Service: {A.GRN + '* running' if state == 'active' else A.RED + '* ' + _clean(state)}{A.RST}")
+        out.append(A.CYN + "-" * cols + A.RST)
+        if error:
+            import textwrap
+            for line in textwrap.wrap(f"{_clean(error)}. cfray does not change this file.", W - 4):
+                row(f"  {A.RED}{line}{A.RST}")
+        elif config is None:
+            row(f"  {A.DIM}No xray server config yet. Go [B]ack and choose Deploy to set up a server.{A.RST}")
+        elif not total:
+            row(f"  {A.DIM}No inbounds configured.{A.RST}")
         else:
-            inbounds = []
-        inbound_indices = [i for i, ib in enumerate(inbounds) if isinstance(ib, dict)]
-
-        summaries = [_parse_inbound_summary(inbounds[i]) for i in inbound_indices]
-
-        # Service status
-        xray_running = False
-        try:
-            r = subprocess.run(["systemctl", "is-active", "xray"],
-                                capture_output=True, text=True, timeout=5)
-            xray_running = r.stdout.strip() == "active"
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-        _w(A.CLR + A.HOME + A.SHOW)
-        W, _ = term_size()
-        W = max(60, W - 2)
-        out = []
-        out.append(f"{A.CYN}{'=' * (W + 2)}{A.RST}")
-        _cmhdr = f" {A.BOLD}{A.CYN}Connection Manager{A.RST}"
-        out.append(f"{A.CYN}|{A.RST}{_cmhdr}{' ' * max(0, W - _vl(_cmhdr))}{A.CYN}|{A.RST}")
-        out.append(f"{A.CYN}{'=' * (W + 2)}{A.RST}")
-
-        # Service status
-        def bx(txt):
-            vlen = _vl(txt)
-            if vlen > W:
-                vis = 0
-                i = 0
-                while i < len(txt) and vis < W - 1:
-                    if txt[i] == '\033' and i + 1 < len(txt) and txt[i + 1] == '[':
-                        j = i + 2
-                        while j < len(txt) and txt[j] != 'm':
-                            j += 1
-                        i = j + 1
-                    else:
-                        vis += _char_width(txt[i])
-                        i += 1
-                txt = txt[:i] + A.RST + "..."
-                vlen = _vl(txt)
-            pad = ' ' * max(0, W - vlen)
-            out.append(f"{A.CYN}|{A.RST}{txt}{pad}{A.CYN}|{A.RST}")
-
-        xray_dot = f"{A.GRN}*{A.RST} running" if xray_running else f"{A.RED}*{A.RST} stopped"
-        bx(f"  Xray Service: {xray_dot}  {A.DIM}(system){A.RST}")
-
-        out.append(f"{A.CYN}{'-' * (W + 2)}{A.RST}")
-
-        # Inbounds
-        _has_inbounds = bool(summaries)
-        if not config:
-            bx(f"  {A.DIM}No xray server config found.{A.RST}")
-            bx(f"  {A.DIM}Use [D] Deploy to set up xray first.{A.RST}")
-        elif not summaries:
-            bx(f"  {A.DIM}No inbounds configured.{A.RST}")
-        else:
-            bx(f"  {A.BOLD}Server Inbounds ({len(summaries)}){A.RST}")
-            bx(f"  {A.DIM}{'-' * (W - 4)}{A.RST}")
-            hdr = f"  {'#':>2}  {'Protocol':<10} {'Port':>6} {'Transport':<12} {'Security':<10} {'Users':>5}"
-            bx(f"{A.BOLD}{hdr}{A.RST}")
-            for i, s in enumerate(summaries[:20]):
-                line = f"  {i+1:>2}  {s['protocol']:<10} {s['port']:>6} {s['transport']:<12} {s['security']:<10} {s['users']:>5}"
-                bx(line)
-
-        out.append(f"{A.CYN}{'-' * (W + 2)}{A.RST}")
-
-        # Footer
-        parts = []
-        if _has_inbounds:
-            parts.append(f"{A.CYN}[V]{A.RST} View")
-            parts.append(f"{A.CYN}[S]{A.RST} Show URIs")
-            parts.append(f"{A.CYN}[U]{A.RST} Add user")
-            parts.append(f"{A.CYN}[X]{A.RST} Remove")
-        parts.append(f"{A.CYN}[A]{A.RST} Add inbound")
-        parts.append(f"{A.CYN}[R]{A.RST} Restart xray")
-        parts.append(f"{A.CYN}[L]{A.RST} Logs")
-        parts.append(f"{A.CYN}[D]{A.RST} Uninstall")
-        parts.append(f"{A.CYN}[B]{A.RST} Back")
-        bx(f"  {'  '.join(parts)}")
-        out.append(f"{A.CYN}{'=' * (W + 2)}{A.RST}")
-
-        _w("\n".join(out) + "\n")
+            part = f"{top + 1}-{min(top + room, total)} of {total}, Up/Down scrolls" if total > room else str(total)
+            row(f"  {A.BOLD}Server Inbounds ({part}){A.RST}")
+            row(f"  {A.BOLD}{'#':>3}  {'Protocol':<13} {'Port':>11} {'Transport':<11} {'Security':<8} {'Users':>5}{A.RST}")
+            for i, ib in enumerate(inbounds[top:top + room], top + 1):
+                s = _parse_inbound_summary(ib)
+                row(f"  {i:>3}  {_fit(s['protocol'], 13)} {_clip(s['port'], 11):>11} {_fit(s['transport'], 11)} "
+                    f"{_fit(s['security'], 8)} {s['users']:>5}")
+        out.append(A.CYN + "-" * cols + A.RST)
+        for line in footer:
+            row(line)
+        out.append(A.CYN + "=" * cols + A.RST)
+        _draw_frame(out, clear=True)
+        _w(A.SHOW)
         _fl()
 
-        key = _read_key_blocking()
-        if isinstance(key, str):
-            key = key.lower()
+        try:
+            key = _read_key_blocking()
+        except EOFError:
+            return
         if key in ("b", "esc", "q", "ctrl-c"):
             return
-
-        if key == "r":
-            _w(f"\n {A.DIM}Restarting xray...{A.RST}\n")
-            _fl()
-            ok, msg = _restart_xray_service()
-            if ok:
-                _w(f" {A.GRN}{msg}{A.RST}\n")
-            else:
-                _w(f" {A.RED}{msg}{A.RST}\n")
-            _fl()
-            time.sleep(1.5)
+        step = {"up": -1, "down": 1, "pageup": -room, "pagedown": room, "home": -total, "end": total}.get(key)
+        if step:
+            top += step
             continue
-
-        if key == "l":
-            _w(A.CLR + A.HOME)
-            _w(f"\n {A.BOLD}{A.CYN}xray Logs (last 30 lines){A.RST}\n")
-            _w(f" {A.DIM}{'-' * 50}{A.RST}\n\n")
-            _fl()
-            try:
-                result = subprocess.run(
-                    ["journalctl", "-u", "xray", "-n", "30", "--no-pager"],
-                    capture_output=True, text=True, timeout=10,
-                )
-                _w(result.stdout[:3000] if result.stdout else f" {A.DIM}(no logs){A.RST}\n")
-            except (OSError, subprocess.SubprocessError) as e:
-                _w(f" {A.RED}Failed to read logs: {e}{A.RST}\n")
-            _w(f"\n {A.DIM}Press any key to go back...{A.RST}\n")
-            _fl()
-            _read_key_blocking()
-            continue
-
-        if key == "d":
-            _w(A.SHOW)
-            _w(f"\n {A.RED}{A.BOLD}Uninstall Xray completely?{A.RST}\n")
-            _w(f" {A.DIM}This will stop xray, remove the binary, config, and systemd service.{A.RST}\n")
-            _w(f"\n {A.RED}Type 'uninstall' to confirm:{A.RST} ")
-            _fl()
-            try:
-                confirm = input().strip().lower()
-            except (EOFError, KeyboardInterrupt, OSError):
-                continue
-            if confirm == "uninstall":
-                _w(f"\n {A.DIM}Uninstalling...{A.RST}\n")
+        try:
+            if key == "r":
+                _w(f"\n {A.DIM}Restarting xray...{A.RST}\n")
                 _fl()
-                ok, msg = _uninstall_all()
-                if ok:
-                    _w(f"\n {A.GRN}{msg}{A.RST}\n")
-                else:
-                    _w(f"\n {A.RED}{msg}{A.RST}\n")
-                _w(f"\n {A.DIM}Press any key to go back...{A.RST}\n")
-                _fl()
-                _read_key_blocking()
-                return
-            else:
-                _w(f" {A.DIM}Cancelled.{A.RST}\n")
-                _fl()
-                time.sleep(1)
-            continue
-
-        if key == "v" and summaries:
-            _w(A.SHOW)
-            which = _tui_prompt_text(f"View which inbound? [1-{len(summaries)}]:")
-            if which:
-                try:
-                    sel = int(which) - 1
-                    if 0 <= sel < len(summaries):
-                        ib_data = inbounds[inbound_indices[sel]]
-                        _w(A.CLR + A.HOME)
-                        _w(f"\n {A.BOLD}{A.CYN}Inbound #{sel+1}{A.RST}\n")
-                        _w(f" {A.DIM}{'-' * 50}{A.RST}\n\n")
-                        pretty = json.dumps(ib_data, indent=2, ensure_ascii=False)
-                        _w(f"{pretty[:3000]}\n")
-                        _w(f"\n {A.DIM}Press any key to go back...{A.RST}\n")
-                        _fl()
-                        _read_key_blocking()
-                except (ValueError, IndexError):
-                    pass
-            continue
-
-        if key == "s" and summaries:
-            _w(A.CLR + A.HOME)
-            _w(f"\n {A.BOLD}{A.CYN}All Client URIs{A.RST}\n")
-            _w(f" {A.DIM}{'-' * 50}{A.RST}\n\n")
-            if not _cm_server_ip:
-                _cm_server_ip = deploy_detect_server_ip() or "<server-ip>"
-            for i, s in enumerate(summaries):
-                real_idx = inbound_indices[i]
-                ib_data = inbounds[real_idx]
-                settings = ib_data.get("settings") or {}
-                clients = settings.get("clients") or []
-                _w(f" {A.BOLD}Inbound #{i+1}{A.RST} ({s['protocol']}:{s['port']} {s['transport']}/{s['security']})\n")
-                for cl in clients:
-                    _cl_uuid = cl.get("id", "")
-                    if _cl_uuid:
-                        _cl_uri = _cm_build_client_uri(ib_data, _cl_uuid, _cm_server_ip)
-                        if _cl_uri:
-                            _w(f"   {A.GRN}{_cl_uri}{A.RST}\n")
-                _w("\n")
-            _w(f" {A.DIM}Press any key to go back...{A.RST}\n")
-            _fl()
-            _read_key_blocking()
-            continue
-
-        if key == "u" and summaries:
-            _w(A.SHOW)
-            which = _tui_prompt_text(f"Add user to which inbound? [1-{len(summaries)}]:")
-            if which:
-                try:
-                    sel = int(which) - 1
-                    if 0 <= sel < len(summaries):
-                        new_uuid = deploy_generate_uuid()
-                        _user_add_ok = False
-                        real_idx = inbound_indices[sel]
-                        ib = inbounds[real_idx]
-                        settings = ib.get("settings")
-                        if not isinstance(settings, dict):
-                            settings = {}
-                            ib["settings"] = settings
-                        clients = settings.get("clients")
-                        if not isinstance(clients, list):
-                            clients = []
-                            settings["clients"] = clients
-                        proto = ib.get("protocol", "vless")
-                        new_client = {"id": new_uuid}
-                        if proto == "vmess":
-                            new_client["alterId"] = 0
-                        clients.append(new_client)
-                        if _write_server_config(config):
-                            ok, msg = _restart_xray_service()
-                            _w(f"\n {A.GRN}User added: {new_uuid}{A.RST}\n")
-                            if not ok:
-                                _w(f" {A.YEL}Warning: {msg}{A.RST}\n")
-                            _user_add_ok = True
-                        else:
-                            clients.pop()
-                            _w(f"\n {A.RED}Failed to write config (run as root?){A.RST}\n")
-                        if _user_add_ok:
-                            if not _cm_server_ip:
-                                _cm_server_ip = deploy_detect_server_ip() or "<server-ip>"
-                            _u_uri = _cm_build_client_uri(ib, new_uuid, _cm_server_ip)
-                            if _u_uri:
-                                _w(f"\n {A.BOLD}{A.CYN}Client URI:{A.RST}\n")
-                                _w(f" {A.GRN}{_u_uri}{A.RST}\n")
-                        _w(f"\n {A.DIM}Press any key to continue...{A.RST}\n")
-                        _fl()
-                        _wait_any_key()
-                except (ValueError, IndexError):
-                    pass
-            continue
-
-        if key == "x" and summaries:
-            _w(A.SHOW)
-            which = _tui_prompt_text(f"Remove which inbound? [1-{len(summaries)}]:")
-            if which:
-                try:
-                    sel = int(which) - 1
-                    if 0 <= sel < len(summaries):
-                        s = summaries[sel]
-                        _w(f" {A.YEL}Remove {s['protocol']}:{s['port']}? [y/N]:{A.RST} ")
-                        _fl()
-                        try:
-                            confirm = input().strip().lower()
-                        except (EOFError, KeyboardInterrupt, OSError):
-                            confirm = ""
-                        if confirm in ("y", "yes"):
-                            real_idx = inbound_indices[sel]
-                            removed = inbounds[real_idx]
-                            inbounds.pop(real_idx)
-                            if _write_server_config(config):
-                                ok, msg = _restart_xray_service()
-                                _w(f" {A.GRN}Inbound removed.{A.RST}\n")
-                                if not ok:
-                                    _w(f" {A.YEL}Warning: {msg}{A.RST}\n")
-                            else:
-                                # Restore in-memory state on write failure
-                                inbounds.insert(real_idx, removed)
-                                _w(f" {A.RED}Failed to write config (run as root?){A.RST}\n")
-                            _fl()
-                            time.sleep(1.5)
-                except (ValueError, IndexError):
-                    pass
-            continue
-
-        if key == "a":
-            # Add inbound wizard
-            _w(A.CLR + A.HOME + A.SHOW)
-            _w(f"\n {A.BOLD}{A.CYN}Add New Inbound{A.RST}\n")
-            _w(f" {A.DIM}{'-' * 40}{A.RST}\n\n")
-            _w(f"  {A.CYN}1{A.RST}. VLESS\n")
-            _w(f"  {A.CYN}2{A.RST}. VMess\n")
-            _w(f"\n Protocol [1]: ")
-            _fl()
-            try:
-                proto_ch = input().strip() or "1"
-            except (EOFError, KeyboardInterrupt, OSError):
-                continue
-            protocol = "vmess" if proto_ch == "2" else "vless"
-
-            _w(f" Port [443]: ")
-            _fl()
-            try:
-                port_str = input().strip() or "443"
-                new_port = int(port_str)
-                if not (1 <= new_port <= 65535):
-                    _w(f" {A.YEL}Invalid port, using 443{A.RST}\n")
-                    new_port = 443
-            except (EOFError, KeyboardInterrupt, OSError):
-                continue
-            except ValueError:
-                _w(f" {A.YEL}Invalid port, using 443{A.RST}\n")
-                new_port = 443
-            # Check for port conflicts -- our own inbounds
-            used_ports = {int(ib.get("port", 0)) for ib in inbounds if isinstance(ib, dict) and ib.get("port")}
-            if new_port in used_ports:
-                _w(f" {A.YEL}Warning: port {new_port} already used by another inbound{A.RST}\n")
-                _w(f" {A.CYN}Continue anyway? [y/N]:{A.RST} ")
-                _fl()
-                try:
-                    _pc = input().strip().lower()
-                except (EOFError, KeyboardInterrupt, OSError):
-                    continue
-                if _pc not in ("y", "yes"):
-                    continue
-            elif not deploy_check_port(new_port):
-                _w(f" {A.YEL}Warning: port {new_port} is already in use by another process{A.RST}\n")
-                _w(f" {A.CYN}Continue anyway? [y/N]:{A.RST} ")
-                _fl()
-                try:
-                    _pc = input().strip().lower()
-                except (EOFError, KeyboardInterrupt, OSError):
-                    continue
-                if _pc not in ("y", "yes"):
-                    continue
-
-            _w(f"\n  {A.CYN}1{A.RST}. TCP\n")
-            _w(f"  {A.CYN}2{A.RST}. WebSocket (ws)\n")
-            _w(f"  {A.CYN}3{A.RST}. XHTTP (xhttp)\n")
-            _w(f"  {A.CYN}4{A.RST}. gRPC\n")
-            _w(f"  {A.CYN}5{A.RST}. HTTP/2 (h2)\n")
-            _w(f"\n Transport [1]: ")
-            _fl()
-            try:
-                tr_ch = input().strip() or "1"
-            except (EOFError, KeyboardInterrupt, OSError):
-                continue
-            tr_map = {"1": "tcp", "2": "ws", "3": "xhttp", "4": "grpc", "5": "h2"}
-            transport = tr_map.get(tr_ch, "tcp")
-
-            _w(f"\n  {A.CYN}1{A.RST}. REALITY\n")
-            _w(f"  {A.CYN}2{A.RST}. TLS\n")
-            _w(f"  {A.CYN}3{A.RST}. None\n")
-            _w(f"\n Security [3]: ")
-            _fl()
-            try:
-                sec_ch = input().strip() or "3"
-            except (EOFError, KeyboardInterrupt, OSError):
-                continue
-            sec_map = {"1": "reality", "2": "tls", "3": "none"}
-            security = sec_map.get(sec_ch, "none")
-
-            # REALITY needs x25519 keys
-            _reality_priv = _reality_pub = _reality_sid = _rsni = ""
-            _tls_cert = _tls_key = ""
-            if security == "reality":
-                _xbin = xray_find_binary(None)
-                if not _xbin:
-                    _w(f" {A.RED}REALITY requires xray binary for key generation.{A.RST}\n")
-                    _w(f" {A.DIM}Falling back to no security. Use Deploy for REALITY.{A.RST}\n")
-                    _fl()
-                    time.sleep(1.5)
-                    security = "none"
-                else:
-                    _reality_priv, _reality_pub = deploy_generate_reality_keys(_xbin)
-                    if not _reality_priv:
-                        _w(f" {A.RED}Key generation failed. Falling back to none.{A.RST}\n")
-                        _fl()
-                        time.sleep(1.5)
-                        security = "none"
-                    else:
-                        _reality_sid = deploy_generate_short_id()
-                        _w(f" {A.DIM}SNI for REALITY [www.google.com]:{A.RST} ")
-                        _fl()
-                        try:
-                            _rsni = input().strip() or "www.google.com"
-                        except (EOFError, KeyboardInterrupt, OSError):
-                            _rsni = "www.google.com"
-            elif security == "tls":
-                _w(f" {A.DIM}TLS cert path [/usr/local/etc/xray/cert.pem]:{A.RST} ")
-                _fl()
-                try:
-                    _tls_cert = input().strip() or "/usr/local/etc/xray/cert.pem"
-                except (EOFError, KeyboardInterrupt, OSError):
-                    _tls_cert = "/usr/local/etc/xray/cert.pem"
-                _w(f" {A.DIM}TLS key path  [/usr/local/etc/xray/key.pem]:{A.RST} ")
-                _fl()
-                try:
-                    _tls_key = input().strip() or "/usr/local/etc/xray/key.pem"
-                except (EOFError, KeyboardInterrupt, OSError):
-                    _tls_key = "/usr/local/etc/xray/key.pem"
-
-            new_uuid = deploy_generate_uuid()
-            _w(f"\n {A.DIM}Generated UUID: {new_uuid}{A.RST}\n")
-
-            # Build inbound manually (use uuid4 suffix for unique tag)
-            _tag_id = deploy_generate_uuid()[:8]
-            new_inbound: dict = {
-                "tag": f"inbound-{_tag_id}",
-                "port": new_port,
-                "listen": "::",
-                "protocol": protocol,
-                "settings": {},
-                "streamSettings": {"network": transport, "security": security},
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
-            }
-
-            # Client
-            client_entry: dict = {"id": new_uuid}
-            if protocol == "vmess":
-                client_entry["alterId"] = 0
-                new_inbound["settings"] = {"clients": [client_entry]}
-            else:
-                new_inbound["settings"] = {
-                    "clients": [client_entry],
-                    "decryption": "none",
-                }
-
-            # Transport settings
-            stream = new_inbound["streamSettings"]
-            if transport == "ws":
-                stream["wsSettings"] = {"path": "/ws"}
-            elif transport in ("xhttp", "splithttp"):
-                stream["network"] = "xhttp"
-                stream["xhttpSettings"] = {"path": "/xhttp"}
-            elif transport == "grpc":
-                stream["grpcSettings"] = {"serviceName": "grpc"}
-            elif transport in ("h2", "http"):
-                stream["httpSettings"] = {"host": [], "path": "/h2"}
-
-            # Security settings
-            if security == "reality" and _reality_priv:
-                stream["realitySettings"] = {
-                    "show": False,
-                    "dest": f"{_rsni}:443",
-                    "xver": 0,
-                    "serverNames": [_rsni],
-                    "privateKey": _reality_priv,
-                    "shortIds": [_reality_sid],
-                }
-                # VLESS+REALITY+TCP needs flow
-                if protocol == "vless" and transport == "tcp":
-                    client_entry["flow"] = "xtls-rprx-vision"
-                _w(f" {A.DIM}Public key: {_reality_pub}{A.RST}\n")
-                _w(f" {A.DIM}Short ID:   {_reality_sid}{A.RST}\n")
-            elif security == "tls":
-                stream["tlsSettings"] = {
-                    "certificates": [{
-                        "certificateFile": _tls_cert,
-                        "keyFile": _tls_key,
-                    }],
-                }
-
-            if config is None:
-                config = {
-                    "log": {"loglevel": "warning"},
-                    "inbounds": [],
-                    "outbounds": [
-                        {"tag": "direct", "protocol": "freedom"},
-                        {"tag": "block", "protocol": "blackhole"},
-                    ],
-                    "routing": {
-                        "domainStrategy": "AsIs",
-                        "rules": [{"type": "field", "ip": ["geoip:private"], "outboundTag": "block"}],
-                    },
-                }
-                inbounds = config["inbounds"]
-
-            _add_ok = False
-            inbounds.append(new_inbound)
-            if _write_server_config(config):
                 ok, msg = _restart_xray_service()
-                _w(f"\n {A.GRN}Inbound added: {protocol}:{new_port} ({transport}/{security}){A.RST}\n")
-                if not ok:
-                    _w(f" {A.YEL}Warning: {msg}{A.RST}\n")
-                _add_ok = True
-            else:
-                inbounds.pop()
-                _w(f"\n {A.RED}Failed to write config (run as root?){A.RST}\n")
+                _w(f" {A.GRN if ok else A.RED}{msg}{A.RST}\n")
+                _pause()
 
-            # Generate and display client URI after successful add
-            if _add_ok:
-                if not _cm_server_ip:
-                    _cm_server_ip = deploy_detect_server_ip() or "<server-ip>"
-                _uri_sni = _rsni or ""
-                _uri_parsed = {
-                    "protocol": protocol,
-                    "address": _cm_server_ip,
-                    "port": new_port,
-                    "uuid": new_uuid,
-                    "type": transport,
-                    "security": security,
-                    "fp": "chrome",
-                }
-                if transport == "ws":
-                    _uri_parsed["path"] = "/ws"
-                    _uri_parsed["host"] = _uri_sni
-                elif transport in ("xhttp", "splithttp"):
-                    _uri_parsed["type"] = "xhttp"
-                    _uri_parsed["path"] = "/xhttp"
-                elif transport == "grpc":
-                    _uri_parsed["serviceName"] = "grpc"
-                elif transport in ("h2", "http"):
-                    _uri_parsed["path"] = "/h2"
-                if security == "reality" and _reality_pub:
-                    _uri_parsed["pbk"] = _reality_pub
-                    _uri_parsed["sid"] = _reality_sid
-                    _uri_parsed["sni"] = _rsni
-                    if protocol == "vless" and transport == "tcp":
-                        _uri_parsed["flow"] = "xtls-rprx-vision"
-                elif security == "tls":
-                    _uri_parsed["sni"] = _uri_sni
-                _uri_tag = f"cfray-{protocol}-{new_port}"
+            elif key == "l":
+                _w(f"{A.CLR}\n {A.BOLD}{A.CYN}xray Logs (last 30 lines){A.RST}\n\n")
+                _fl()
                 try:
-                    _client_uri = _build_uri(_uri_parsed, _uri_sni, _uri_tag)
-                    _w(f"\n {A.BOLD}{A.CYN}Client URI:{A.RST}\n")
-                    _w(f" {A.GRN}{_client_uri}{A.RST}\n")
-                except (KeyError, ValueError, TypeError) as _uri_err:
-                    _w(f" {A.DIM}(Could not generate client URI: {_uri_err}){A.RST}\n")
+                    r = subprocess.run(["journalctl", "-u", "xray", "-n", "30", "--no-pager", "--no-hostname"],
+                                       capture_output=True, text=True, errors="replace", timeout=10)
+                    text = r.stdout or r.stderr
+                except (OSError, subprocess.SubprocessError) as e:
+                    text = f"Failed to read logs: {e}"
+                _w("\n".join(f" {_clean(ln)}" for ln in text.splitlines()) + "\n")
+                _pause()
 
-            _w(f"\n {A.DIM}Press any key to continue...{A.RST}\n")
+            elif key == "d":
+                _w(A.CLR)
+                ok, msg = _uninstall_all()
+                _w(f"\n {A.GRN if ok else A.RED}" + "\n ".join(msg.splitlines()) + f"{A.RST}\n")
+                _pause()
+                if ok:
+                    return
+
+            elif key == "v" and total:
+                n = _prompt_number(f"View which inbound? [1-{total}]: ", total)
+                if n:
+                    _w(f"{A.CLR}\n {A.BOLD}{A.CYN}Inbound #{n}{A.RST}\n\n")
+                    pretty = json.dumps(inbounds[n - 1], indent=2, ensure_ascii=False)
+                    pretty = re.sub(r'"(privateKey|mldsa65Seed|decryption|key)": (?:"(?!none")[^"]*"|\[[^]]*\])',
+                                    r'"\1": "(hidden)"', pretty)
+                    _w("\n".join(_clean(ln) for ln in pretty.splitlines()) + "\n")
+                    _pause()
+
+            elif key == "s" and total:
+                _w(f"{A.CLR}\n {A.BOLD}{A.CYN}All Client URIs{A.RST}\n")
+                server_ip = server_ip or _cm_ask_server_ip()
+                for i, ib in enumerate(inbounds, 1):
+                    s = _parse_inbound_summary(ib)
+                    _w(f"\n {A.BOLD}Inbound #{i}{A.RST} ({s['protocol']}:{s['port']} {s['transport']}/{s['security']})\n")
+                    _cm_print_links(ib, _cm_clients(ib), server_ip)
+                _pause()
+
+            elif key in ("u", "x") and total:
+                verb = "Add a user to" if key == "u" else "Remove"
+                n = _prompt_number(f"{verb} which inbound? [1-{total}]: ", total)
+                if not n:
+                    continue
+                seen = inbounds[n - 1]
+                changed: dict = {}
+
+                def edit(live: list) -> str:
+                    # Same place if possible: two inbounds can be equal
+                    at = next((i for i in range(len(live)) if live[i] == seen), -1)
+                    if at < 0:
+                        return "The config file changed in the meantime. Look at the new list and try again."
+                    if key == "x":
+                        live.pop(at)
+                        return ""
+                    changed["user"], problem = _cm_add_user(live[at])
+                    changed["inbound"] = live[at]
+                    return problem
+
+                _w(A.SHOW + "\n")
+                if key == "x":
+                    s = _parse_inbound_summary(seen)
+                    if _cm_input(f"{A.YEL}Remove {s['protocol']}:{s['port']} with {s['users']} "
+                                 f"user(s)?{A.RST} [y/N]").lower() not in ("y", "yes"):
+                        continue
+                _w(f"\n {A.DIM}Checking the new config and restarting xray...{A.RST}\n")
+                _fl()
+                ok, msg = _cm_change(edit)
+                if not ok:
+                    _w(f" {A.RED}{'No user was added' if key == 'u' else 'Not removed'}: {msg}{A.RST}\n")
+                elif key == "x":
+                    _w(f" {A.GRN}Inbound removed.{A.RST}\n")
+                else:
+                    _w(f" {A.GRN}User added: {changed['user']['id']}{A.RST}\n")
+                    server_ip = server_ip or _cm_ask_server_ip()
+                    _w(f"\n {A.BOLD}{A.CYN}Client URI:{A.RST}\n")
+                    _cm_print_links(changed["inbound"], [changed["user"]], server_ip)
+                _pause()
+
+            elif key == "a" and not error:
+                _w(A.CLR)
+                if not os.path.isfile(DEPLOY_XRAY_BIN):
+                    _w(f"\n {A.RED}Xray is not installed. Go back and choose Deploy.{A.RST}\n")
+                    _pause()
+                    continue
+                try:
+                    new = _cm_add_wizard(inbounds)
+                except ValueError as e:
+                    _w(f"\n {A.RED}{e} Nothing was changed.{A.RST}\n")
+                    _pause()
+                    continue
+
+                def add(live: list) -> str:
+                    problem = _cm_port_problem(new["port"], live)
+                    if not problem:
+                        live.append(new)
+                    return problem
+
+                _w(f"\n {A.DIM}Checking the new config and restarting xray...{A.RST}\n")
+                _fl()
+                ok, msg = _cm_change(add)
+                if ok:
+                    s = _parse_inbound_summary(new)
+                    _w(f" {A.GRN}Inbound added: {s['protocol']}:{s['port']} ({s['transport']}/{s['security']}){A.RST}\n")
+                    _w(f" {A.DIM}If this server has a firewall, allow TCP port {s['port']}.{A.RST}\n")
+                    server_ip = server_ip or _cm_ask_server_ip()
+                    _w(f"\n {A.BOLD}{A.CYN}Client URI:{A.RST}\n")
+                    _cm_print_links(new, new["settings"]["clients"], server_ip)
+                else:
+                    _w(f" {A.RED}Inbound not added: {msg}{A.RST}\n")
+                _pause()
+        except (EOFError, KeyboardInterrupt):
+            _w(f"\n {A.DIM}Cancelled.{A.RST}\n")
             _fl()
-            _wait_any_key()
-            continue
+            time.sleep(0.5)
+        except OSError as e:
+            _w(f"\n {A.RED}{_clean(str(e))}{A.RST}\n")
+            _pause()
 
 
 # ─── End Xray Server Deploy ──────────────────────────────────────────────
@@ -8003,202 +7436,135 @@ async def _tui_connection_manager(args):
 # ─── Worker Proxy ─────────────────────────────────────────────────────────────
 
 
-def _worker_proxy_generate_script(origin_host: str, origin_port: int,
-                                   origin_security: str = "tls") -> str:
-    """Generate CF Worker script to proxy WS to an origin behind CF CDN.
+def _clean_worker_host(text: str) -> str:
+    """Host name of a pasted address or URL, in lower case. '' if there is none."""
+    text = text.strip()
+    try:
+        host = urllib.parse.urlsplit(text if "://" in text else "//" + text).hostname or ""
+        host = host.rstrip(".").encode("idna").decode("ascii").lower()
+    except ValueError:  # includes UnicodeError
+        return ""
+    label = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+    # The last part of a name is never a number: that would be an IP address
+    return host if len(host) <= 253 and re.fullmatch(rf"({label}\.)+(?![0-9]+$){label}", host) else ""
 
-    Unlike _cdn_generate_worker_script (which targets a raw IP you own),
-    this targets an existing CF-backed host domain.  The Worker rewrites
-    the Host header so CF routes the internal fetch to the real origin.
-    """
-    scheme = "https" if origin_security in ("tls", "reality") else "http"
-    port_part = ("" if (scheme == "https" and origin_port == 443)
-                      or (scheme == "http" and origin_port == 80)
-                 else f":{origin_port}")
+
+def _worker_proxy_origin(parsed: dict) -> Tuple[str, str]:
+    """Origin URL that a Worker has to fetch for this config. Returns (url, why not)."""
+    if parsed.get("type") != "ws":
+        return "", f"Only WebSocket (ws) configs work through a Worker. Yours uses {parsed.get('type')}."
+    security = parsed.get("security") or "none"
+    if security not in ("tls", "none"):
+        return "", f"A Worker cannot connect to a server with {security} security."
+    host = ""
+    for value in (parsed.get("host"), parsed.get("sni"), parsed.get("address")):
+        host = _clean_worker_host(value or "")
+        if host:
+            break
+    if not host:
+        return "", ("A Worker needs a domain name for the server; it cannot fetch a bare IP address. "
+                    "Point a domain to your server and use it as host in the config.")
+    scheme, default = ("https", 443) if security == "tls" else ("http", 80)
+    port = parsed["port"]
+    return f"{scheme}://{host}" + ("" if port == default else f":{port}"), ""
+
+
+def _worker_proxy_generate_script(origin: str) -> str:
+    """Cloudflare Worker script that passes every request on to *origin* (scheme://host[:port])."""
     return f"""\
-// CFray Worker Proxy — route ANY SNI to origin
-// Deploy: dash.cloudflare.com → Workers & Pages → Create → Deploy
-// Free tier: 100K requests/day
+// CFray Worker Proxy: passes WebSocket requests on to your server
+// Free plan: 100,000 requests per day
+
+const ORIGIN = {json.dumps(origin)};
 
 export default {{
   async fetch(request) {{
     const url = new URL(request.url);
-    const origin = "{scheme}://{origin_host}{port_part}" + url.pathname;
-    const headers = new Headers(request.headers);
-    headers.set("Host", "{origin_host}");
-    return fetch(origin, {{
-      method: request.method,
-      headers: headers,
-    }});
+    return fetch(ORIGIN + url.pathname + url.search, request);
   }}
 }};"""
 
 
 async def _tui_worker_proxy(args):
-    """Worker Proxy — paste any VLESS URI, deploy a CF Worker, run pipeline
-    with ALL CF SNIs enabled.
+    """Worker Proxy: make a Cloudflare Worker script for a WebSocket config.
 
-    CF enforces zone matching (SNI must match Host domain's zone), so a
-    random VLESS config only works with the original SNI.  A CF Worker
-    sits in its own zone (*.workers.dev); the Worker rewrites Host to the
-    origin domain and proxies internally.  Result: every CF SNI works.
-    """
+    A config only works with the SNI of its own Cloudflare zone. A Worker has its
+    own name (*.workers.dev), so it gives the same server a different SNI."""
     enable_ansi()
-    _w(A.CLR + A.HOME + A.SHOW)
     cols, _ = term_size()
-    W = cols - 2
+    _w(f"{A.CLR}{A.SHOW}\n{A.CYN}{'=' * cols}{A.RST}\n")
+    _w(f"{A.CYN}|{A.RST}" + _fit(f" {A.BOLD}{A.WHT}Worker Proxy - a new SNI for a WebSocket config{A.RST}", cols - 2)
+       + f"{A.CYN}|{A.RST}\n{A.CYN}{'=' * cols}{A.RST}\n\n")
+    _w(f" {A.DIM}If the domain (SNI) of your config is blocked, a Cloudflare Worker gives you{A.RST}\n")
+    _w(f" {A.DIM}a new *.workers.dev name. The Worker passes the traffic on to your server.{A.RST}\n\n")
 
-    _w(f"\n{A.CYN}{'=' * (W + 2)}{A.RST}\n")
-    _w(f"{A.CYN}|{A.RST} {A.BOLD}{A.WHT}Worker Proxy -- Fresh SNI for Any VLESS Config{A.RST}" +
-       " " * max(0, W - 50) + f"{A.CYN}|{A.RST}\n")
-    _w(f"{A.CYN}{'=' * (W + 2)}{A.RST}\n\n")
+    def stop(message: str):
+        _w(f"\n {A.RED}{_clean(message)}{A.RST}\n")
+        _pause()
 
-    _w(f" {A.DIM}If the original domain's SNI is blocked by DPI, a CF Worker gives{A.RST}\n")
-    _w(f" {A.DIM}you a fresh *.workers.dev SNI. The Worker proxies to the original{A.RST}\n")
-    _w(f" {A.DIM}server, so your configs work with a different (unblocked) SNI.{A.RST}\n\n")
-
-    # -- Step 1: Paste VLESS URI --
     _restore_console_input()
-    _w(f" {A.BOLD}{A.CYN}[1/3]{A.RST} {A.BOLD}Paste your VLESS config URI:{A.RST}\n")
-    _w(f" {A.DIM}(a full vless://... URI){A.RST}\n ")
+    _w(f" {A.BOLD}{A.CYN}[1/3]{A.RST} {A.BOLD}Paste your config{A.RST} {A.DIM}(vless:// or vmess:// with WebSocket){A.RST}\n ")
     _fl()
     try:
-        uri = input().strip()
+        uri = _ask()
     except (EOFError, KeyboardInterrupt, OSError):
         return
     if not uri:
-        _w(f"\n {A.RED}Cancelled.{A.RST}\n")
-        time.sleep(1)
         return
+    try:
+        parsed = _parse_uri(uri)
+    except ValueError as e:
+        return stop(f"This config cannot be used: {e}")
+    origin, problem = _worker_proxy_origin(parsed)
+    if problem:
+        return stop(problem)
 
-    parsed = parse_vless_full(uri)
-    if not parsed:
-        _w(f"\n {A.RED}Invalid VLESS URI.{A.RST}\n")
-        _w(f" {A.DIM}Press any key...{A.RST}\n")
+    _w(f"\n   {A.GRN}Protocol: {parsed['protocol'].upper()}  |  Path: {_clean(parsed.get('path') or '/')}{A.RST}\n")
+    _w(f"   {A.GRN}The Worker connects to: {origin}{A.RST}\n")
+    _w(f"   {A.DIM}This name has to lead to your server.{A.RST}\n\n")
+
+    _w(f" {A.BOLD}{A.CYN}[2/3]{A.RST} {A.BOLD}Worker script:{A.RST}\n\n")
+    _w(f" {A.DIM}{'-' * (cols - 2)}{A.RST}\n")
+    _w(f"{A.WHT}{_worker_proxy_generate_script(origin)}{A.RST}\n")
+    _w(f" {A.DIM}{'-' * (cols - 2)}{A.RST}\n\n")
+    _w(f" {A.BOLD}How to deploy it:{A.RST}\n\n")
+    _w(f"   {A.WHT}1.{A.RST} Open {A.CYN}dash.cloudflare.com{A.RST} -> Workers & Pages -> Create\n")
+    _w(f"   {A.WHT}2.{A.RST} Create a Worker, give it any name and deploy it\n")
+    _w(f"   {A.WHT}3.{A.RST} Open \"Edit code\", delete the code there and paste the script above\n")
+    _w(f"   {A.WHT}4.{A.RST} Deploy again and copy the Worker address, for example\n")
+    _w(f"      {A.GRN}my-proxy.username.workers.dev{A.RST}\n\n")
+
+    _flush_stdin()  # rest of a multi-line paste
+    _restore_console_input()
+    while True:
+        _w(f" {A.BOLD}{A.CYN}[3/3]{A.RST} {A.YEL}Worker address{A.RST} (Enter to skip): ")
         _fl()
-        _read_key_blocking()
-        return
+        try:
+            text = _ask()
+        except (EOFError, KeyboardInterrupt, OSError):
+            return
+        if not text:
+            return
+        worker = _clean_worker_host(text)
+        if worker:
+            break
+        _w(f" {A.RED}This is not a host name. Example: my-proxy.username.workers.dev{A.RST}\n")
 
-    # Must be WS transport
-    if parsed.get("type") not in ("ws", "websocket"):
-        _w(f"\n {A.RED}Only WebSocket (ws) transport is supported for Worker proxy.{A.RST}\n")
-        _w(f" {A.DIM}Your config uses: {parsed.get('type', 'unknown')}{A.RST}\n")
-        _w(f" {A.DIM}Press any key...{A.RST}\n")
-        _fl()
-        _read_key_blocking()
-        return
-
-    # Extract origin info — Host header is what CF uses for internal routing
-    origin_host = parsed.get("host") or parsed.get("sni") or parsed.get("address", "")
-    origin_port = parsed.get("port", 443)
-    ws_path = parsed.get("path", "/")
-    uuid_val = parsed.get("uuid", "")
-    security = parsed.get("security", "tls")
-
-    _w(f"\n   {A.GRN}Protocol: VLESS  |  Transport: WS  |  Security: {security}{A.RST}\n")
-    _w(f"   {A.GRN}Origin host: {origin_host}:{origin_port}  |  Path: {ws_path}{A.RST}\n")
-    _w(f"   {A.GRN}UUID: {uuid_val[:8]}...{A.RST}\n\n")
-
-    # -- Step 2: Generate Worker script --
-    _w(f" {A.BOLD}{A.CYN}[2/3]{A.RST} {A.BOLD}Worker script generated:{A.RST}\n\n")
-    script = _worker_proxy_generate_script(origin_host, origin_port, security)
-    _w(f" {A.DIM}{'-' * (W - 2)}{A.RST}\n")
-    for line in script.split("\n"):
-        _w(f" {A.WHT}{line}{A.RST}\n")
-    _w(f" {A.DIM}{'-' * (W - 2)}{A.RST}\n\n")
-
-    _w(f" {A.BOLD}Deploy instructions:{A.RST}\n\n")
-    _w(f"   {A.WHT}1.{A.RST} Go to {A.CYN}dash.cloudflare.com{A.RST} -> Workers & Pages -> Create\n")
-    _w(f"   {A.WHT}2.{A.RST} Click {A.WHT}\"Create Worker\"{A.RST}, name it anything\n")
-    _w(f"   {A.WHT}3.{A.RST} Click {A.WHT}\"Deploy\"{A.RST}, then {A.WHT}\"Edit Code\"{A.RST}\n")
-    _w(f"   {A.WHT}4.{A.RST} Delete all default code, paste the script above\n")
-    _w(f"   {A.WHT}5.{A.RST} Click {A.WHT}\"Deploy\"{A.RST} again\n")
-    _w(f"   {A.WHT}6.{A.RST} Copy your Worker URL (e.g. {A.GRN}my-proxy.username.workers.dev{A.RST})\n\n")
-
-    # -- Step 3: Get Worker URL --
-    _flush_stdin()  # drain stale bytes from multi-line URI paste
-    _restore_console_input()  # re-enable line editing (arrow keys, backspace)
-    _w(f" {A.BOLD}{A.CYN}[3/3]{A.RST} {A.YEL}Enter your Worker URL when deployed{A.RST} (or Enter to skip): ")
+    new = dict(parsed, address=worker, host=worker, sni=worker, port=443, security="tls",
+               alpn="http/1.1", fp=parsed.get("fp") or "chrome", flow="", pbk="", sid="", spx="")
+    new["extra_params"] = {}  # certificate pins and the like belong to the old server
+    new_uri = _build_uri(new, worker, "Worker-Proxy")
+    _w(f"\n {A.BOLD}New config:{A.RST}\n {A.GRN}{new_uri}{A.RST}\n\n")
+    _w(f"   {A.DIM}Client -> any Cloudflare IP (SNI {worker}) -> Worker -> {origin}{A.RST}\n\n")
+    _w(f" {A.YEL}Test this config with the pipeline now?{A.RST} [Y/n]: ")
     _fl()
     try:
-        worker_url = input().strip()
+        answer = _ask().lower()
     except (EOFError, KeyboardInterrupt, OSError):
         return
-
-    if not worker_url:
-        _w(f"\n {A.DIM}Skipped. Deploy the Worker first, then come back.{A.RST}\n")
-        _w(f" {A.DIM}Press any key...{A.RST}\n")
-        _fl()
-        _read_key_blocking()
-        return
-
-    # Clean up URL — strip protocol prefix and stale paste garbage
-    worker_url = worker_url.replace("https://", "").replace("http://", "").rstrip("/")
-    # Multi-line paste can leave stale chars (e.g. "6" from "#polaris\n6")
-    # prefixed to the URL.  Strip leading non-letter chars before the domain.
-    _m = re.search(r'[a-zA-Z]', worker_url)
-    if _m and _m.start() > 0 and ".workers.dev" in worker_url:
-        worker_url = worker_url[_m.start():]
-    _w(f"\n   {A.GRN}Worker URL: {worker_url}{A.RST}\n")
-
-    # Build new VLESS URI pointing through the Worker
-    new_parsed = dict(parsed)
-    new_parsed["address"] = worker_url
-    new_parsed["host"] = worker_url
-    new_parsed["sni"] = worker_url
-    new_parsed["port"] = 443
-    new_parsed["security"] = "tls"
-    new_uri = build_vless_uri(new_parsed, worker_url, "Worker-Proxy")
-
-    _w(f"\n {A.BOLD}New config URI:{A.RST}\n")
-    _w(f" {A.GRN}{new_uri}{A.RST}\n\n")
-
-    _w(f" {A.BOLD}{A.CYN}How it works:{A.RST}\n")
-    _w(f"   {A.DIM}Client -> any CF IP (SNI={worker_url}) -> CF routes to Worker{A.RST}\n")
-    _w(f"   {A.DIM}Worker -> Host={origin_host} -> CF routes to original server{A.RST}\n")
-    _w(f"   {A.DIM}Result: fresh *.workers.dev SNI instead of original domain!{A.RST}\n\n")
-
-    # Offer pipeline test
-    _w(f" {A.YEL}Run pipeline test with ALL SNIs?{A.RST} [Y/n]: ")
-    _fl()
-    try:
-        ans = input().strip().lower()
-    except (EOFError, KeyboardInterrupt, OSError):
-        ans = "n"
-
-    if ans in ("", "y", "yes"):
-        re_parsed = parse_vless_full(new_uri)
-        if re_parsed:
-            # CF zone matching applies to Workers too — only the Worker URL
-            # works as SNI (it's in the workers.dev zone).  Other CF domains
-            # (discord.com, etc.) return 403 because Host is cross-zone.
-            # The Worker gives you a fresh random *.workers.dev SNI instead
-            # of the original (possibly blocked) domain.
-            pcfg = PipelineConfig(
-                uri=new_uri, parsed=re_parsed,
-                sni_pool=[],
-                frag_preset="all",
-                transport_variants=[],
-                max_expansion=1500,
-            )
-            xray_bin = xray_find_binary(getattr(args, "xray_bin", None))
-            if not xray_bin:
-                _w(f" {A.YEL}Xray not found. Installing...{A.RST}\n")
-                _fl()
-                xray_bin = xray_install()
-            if xray_bin:
-                xst = XrayTestState()
-                xdash = await _run_pipeline_core(xst, pcfg, xray_bin)
-                await _post_pipeline_results(xst, xdash, args)
-                return  # interactive loop handles exit
-            else:
-                _w(f"   {A.RED}Could not find/install xray-core{A.RST}\n")
-        else:
-            _w(f"   {A.RED}Failed to parse generated URI{A.RST}\n")
-
-    _w(f"\n {A.DIM}Press any key to go back...{A.RST}\n")
-    _fl()
-    _read_key_blocking()
+    if answer in ("", "y", "yes"):
+        # Only the Worker's own name works as SNI, so there are no other SNIs to try
+        return await _tui_run_pipeline(args, new_uri)
 
 
 # ─── End Worker Proxy ─────────────────────────────────────────────────────────
@@ -8209,7 +7575,9 @@ class Dashboard:
         self.st = st
         self.sort = "score"
         self.offset = 0
-        self.show_domains = False
+        self.vis = 1  # result rows that fit on the screen
+        self.end = 0.0  # when the scan finished
+        self.live = True  # the scan task still runs: no keys yet
 
     def _bar(self, cur: int, tot: int, w: int = 24) -> str:
         if tot == 0:
@@ -8229,376 +7597,297 @@ class Dashboard:
 
     def _speed_str(self, v: float) -> str:
         if v <= 0:
-            return f"{A.DIM}     -{A.RST}"
+            return f"{A.DIM}    -{A.RST}"
         if v >= 1:
             return f"{A.GRN}{v:5.1f}{A.RST}"
         return f"{A.YEL}{v * 1000:4.0f}K{A.RST}"
+
+    def _progress(self, W: int) -> List[str]:
+        """One row per scan step."""
+        s = self.st
+        bw = max(5, min(24, W - 52))
+
+        def running(label: str) -> str:
+            pct = s.done_count * 100 // max(1, s.total)
+            if s.finished:
+                return f" {A.YEL}! {label:<20}stopped at {pct}%{A.RST}"
+            return (f" {A.GRN}▶{A.RST} {A.BOLD}{label:<20}{A.RST}[{self._bar(s.done_count, s.total, bw)}] "
+                    f"{s.done_count}/{s.total}  {pct}%")
+
+        out = []
+        if s.phase == "latency" and (not s.finished or s.interrupted):
+            out.append(running("Latency"))
+        elif s.alive_n or s.dead_n:
+            out.append(f" {A.GRN}✓{A.RST} {'Latency':<20}{A.GRN}{s.alive_n} alive{A.RST}  {A.DIM}{s.dead_n} dead{A.RST}")
+        else:
+            out.append(f" {A.DIM}○ {'Latency':<20}waiting...{A.RST}")
+        for rn, rc in enumerate(s.rounds, 1):
+            label = f"Speed R{rn} ({rc.label}x{rc.keep})"
+            if s.cur_round == rn and (not s.finished or s.interrupted):
+                out.append(running(label))
+            elif s.cur_round >= rn:
+                out.append(f" {A.GRN}✓{A.RST} {label:<20}{A.GRN}done{A.RST}")
+            else:
+                out.append(f" {A.DIM}○ {label:<20}{'not run' if s.finished else 'waiting...'}{A.RST}")
+        return out
+
+    def _columns(self, W: int, total: int) -> list:
+        """Result columns that fit: (title, width, left aligned, cell text)."""
+        s = self.st
+
+        def ms(v: float) -> str:
+            return f"{v:.0f}" if v > 0 else f"{A.DIM}-{A.RST}"
+
+        rounds = [(f"R{i + 1}", 5, False,
+                   lambda r, i=i: self._speed_str(r.speeds[i] if i < len(r.speeds) else 0))
+                  for i in range(len(s.rounds))]
+        cols = [
+            ("#", max(3, len(str(total))), False, None),
+            ("IP", max([15] + [len(ip) for ip in s.res]), True, lambda r: r.ip),
+            ("Dom", 3, False, lambda r: str(len(r.domains))),
+            ("Ping", 6, False, lambda r: ms(r.tcp_ms) if r.alive
+             else f"{A.RED}dead{A.RST}" if r.error else "-"),  # "-" = not tested yet
+            ("Conn", 6, False, lambda r: ms(r.tls_ms)),
+            *rounds,
+            ("Colo", 6 if s.geo_tag else 4, False,
+             lambda r: f"{r.country} {r.colo}".strip() or f"{A.DIM}-{A.RST}"),
+            ("Score", 5, False, lambda r: self._cscore(r.score)),
+        ]
+
+        def excess() -> int:
+            return sum(c[1] + 2 for c in cols) - 1 - W
+
+        if rounds and excess() > 0:
+            at = cols.index(rounds[0])
+            cols[at:at + len(rounds)] = [("Best", 5, False, lambda r: self._speed_str(r.best_mbps))]
+        for name in ("Dom", "Ping", "Colo"):
+            if excess() > 0:
+                cols = [c for c in cols if c[0] != name]
+        if excess() > 0:
+            cols[1] = ("IP", max(8, cols[1][1] - excess()), True, cols[1][3])
+        return cols
 
     def draw(self):
         cols, rows = term_size()
         W = cols - 2
         s = self.st
-        vis = max(3, rows - 18 - len(s.rounds))
-        out: List[str] = []
+        if s.finished and not self.end:
+            self.end = time.monotonic()
+        elapsed = _fmt_elapsed((self.end or time.monotonic()) - s.start_time) if s.start_time else "0s"
+        state = "^C stop" if not s.finished else "stopped" if s.interrupted else "done"
 
-        def bx(c: str):
-            out.append(f"{A.CYN}║{A.RST}" + c + " " * max(0, W - _vl(c)) + f"{A.CYN}║{A.RST}")
+        def spread(left: str, right: str) -> str:
+            return left + " " * max(1, W - _vl(left) - _vl(right) - 1) + right
 
-        out.append(f"{A.CYN}╔{'═' * W}╗{A.RST}")
-        elapsed = _fmt_elapsed(time.monotonic() - s.start_time) if s.start_time else "0s"
-        title = f" {A.BOLD}{A.WHT}CF Config Scanner{A.RST}"
-        right = f"{A.DIM}{elapsed}  |  {s.mode}  |  ^C stop{A.RST}"
-        bx(title + " " * max(1, W - _vl(title) - _vl(right)) + right)
-        out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
+        counts = f"   {A.DIM}Configs:{A.RST} {len(s.configs)}   {A.DIM}IPs:{A.RST} {len(s.ips)}"
+        if s.latency_cut_n:
+            counts += f"   {A.DIM}Cut:{A.RST} {s.latency_cut_n}"
+        if s.unresolved:
+            counts += f"   {A.YEL}Unresolved: {len(s.unresolved)}{A.RST}"
+        name = _clip(_clean(os.path.basename(s.input_file)), max(8, W - 7 - _vl(counts)))
 
-        fname = os.path.basename(s.input_file)
-        info = f" {A.DIM}File:{A.RST} {fname}   {A.DIM}Configs:{A.RST} {len(s.configs)}   {A.DIM}Unique IPs:{A.RST} {len(s.ips)}"
-        if s.latency_cut_n > 0:
-            info += f"   {A.DIM}Cut:{A.RST} {s.latency_cut_n}"
-        bx(info)
-        out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-
-        bw = min(24, W - 55)
-
-        if s.phase == "latency":
-            pct = s.done_count * 100 // max(1, s.total)
-            bx(f" {A.GRN}▶{A.RST} {A.BOLD}Latency{A.RST}          [{self._bar(s.done_count, s.total, bw)}] {s.done_count}/{s.total}  {pct}%")
-        elif s.alive_n > 0:
-            cut_info = f"  {A.DIM}cut {s.latency_cut_n}{A.RST}" if s.latency_cut_n > 0 else ""
-            bx(f" {A.GRN}✓{A.RST} Latency          {A.GRN}{s.alive_n} alive{A.RST}  {A.DIM}{s.dead_n} dead{A.RST}{cut_info}")
-        else:
-            bx(f" {A.DIM}○ Latency          waiting...{A.RST}")
-
-        for i, rc in enumerate(s.rounds):
-            rn = i + 1
-            lbl = f"Speed R{rn} ({rc.label}x{rc.keep})"
-            if s.cur_round == rn and s.phase.startswith("speed") and not s.finished:
-                pct = s.done_count * 100 // max(1, s.total)
-                bx(f" {A.GRN}▶{A.RST} {A.BOLD}{lbl:<18}{A.RST}[{self._bar(s.done_count, s.total, bw)}] {s.done_count}/{s.total}  {pct}%")
-            elif s.cur_round > rn or (s.cur_round >= rn and s.finished):
-                bx(f" {A.GRN}✓{A.RST} {lbl:<18}{A.GRN}done{A.RST}")
-            else:
-                bx(f" {A.DIM}○ {lbl:<18}waiting...{A.RST}")
-
-        out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-        parts = []
-        if s.alive_n > 0:
-            alats = [r.tls_ms for r in s.res.values() if r.alive and r.tls_ms > 0]
-            avg_lat = statistics.mean(alats) if alats else 0
-            parts.append(f"{A.GRN}● {s.alive_n}{A.RST} alive")
-            parts.append(f"{A.RED}● {s.dead_n}{A.RST} dead")
-            if avg_lat:
-                parts.append(f"{A.DIM}avg latency:{A.RST} {avg_lat:.0f}ms")
+        stats = ""
+        if s.alive_n:
+            lats = [r.tls_ms for r in s.res.values() if r.alive and r.tls_ms > 0]
+            stats = f" {A.GRN}● {s.alive_n}{A.RST} alive  {A.RED}● {s.dead_n}{A.RST} dead"
+            if lats:
+                stats += f"  {A.DIM}avg latency{A.RST} {statistics.mean(lats):.0f}ms"
             if s.best_speed > 0:
-                parts.append(f"{A.CYN}best:{A.RST} {s.best_speed:.2f} MB/s")
-        bx(" " + "   ".join(parts) if parts else " ")
+                stats += f"  {A.CYN}best{A.RST} {s.best_speed:.2f} MB/s"
+        elif s.finished:
+            stats = f" {A.RED}No IP answered.{A.RST} Check the configs, your connection or --timeout."
 
-        out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
-
-        hdr = f" {A.BOLD}{'#':>3}  {'IP':<16} {'Dom':>3}  {'Ping':>6}  {'Conn':>6}"
-        for i, rc in enumerate(s.rounds):
-            hdr += f"  {'R' + str(i + 1):>5}"
-        hdr += f"  {'Colo':>4}  {'Score':>5}{A.RST}"
-        bx(hdr)
-
-        sep = f" {'─' * 3}  {'─' * 16} {'─' * 3}  {'─' * 6}  {'─' * 6}"
-        for _ in s.rounds:
-            sep += f"  {'─' * 5}"
-        sep += f"  {'─' * 4}  {'─' * 5}"
-        bx(f"{A.DIM}{sep}{A.RST}")
+        # 14 rows are fixed; three separators are optional
+        progress = self._progress(W)
+        sep: List[Optional[str]] = [None]
+        if rows - 14 - len(progress) < 5:
+            sep = []
+        room = max(2, rows - 14 + (0 if sep else 3))
+        if len(progress) > room // 2:
+            first = max(0, min(s.cur_round + 1, len(progress)) - max(1, room // 2))
+            progress = progress[first:first + max(1, room // 2)]
+        self.vis = vis = max(1, room - len(progress))
 
         results = sorted_all(s, self.sort)
-        total_results = len(results)
-        page = results[self.offset : self.offset + vis]
-
+        self.offset = _scroll("", self.offset, len(results), vis)
+        page = results[self.offset:self.offset + vis]
+        table = self._columns(W, len(results))
+        lines = []
         for rank, r in enumerate(page, self.offset + 1):
-            if not r.alive:
-                row = f" {A.DIM}{rank:>3}  {r.ip:<16} {len(r.domains):>3}  {A.RED}{'dead':>6}{A.RST}{A.DIM}  {'':>6}"
-                for j in range(len(s.rounds)):
-                    row += f"  {'':>5}"
-                row += f"  {'':>4}  {A.RED}{'--':>5}{A.RST}"
-                bx(row)
-                continue
-            tcp = f"{r.tcp_ms:6.0f}" if r.tcp_ms > 0 else f"{A.DIM}     -{A.RST}"
-            tls = f"{r.tls_ms:6.0f}" if r.tls_ms > 0 else f"{A.DIM}     -{A.RST}"
-            row = f" {rank:>3}  {r.ip:<16} {len(r.domains):>3}  {tcp}  {tls}"
-            for j in range(len(s.rounds)):
-                if j < len(r.speeds) and r.speeds[j] > 0:
-                    row += f"  {self._speed_str(r.speeds[j])}"
-                else:
-                    row += f"  {A.DIM}    -{A.RST}"
-            if r.colo:
-                cl = f"{r.colo:>4}"
-            else:
-                cl = f"{A.DIM}   -{A.RST}"
-            row += f"  {cl}  {self._cscore(r.score)}"
-            bx(row)
+            cells = []
+            for title, width, left, text in table:
+                cell = text(r) if text else str(rank)
+                pad = " " * (width - _vl(cell))
+                cells.append(_clip(cell, width) + pad if left else pad + cell)
+            dim = "" if r.alive else A.DIM
+            lines.append(f" {dim}{f'  {dim}'.join(cells)}{A.RST}")
 
-        for _ in range(vis - len(page)):
-            bx("")
-
-        out.append(f"{A.CYN}╠{'═' * W}╣{A.RST}")
+        def key(k: str, text: str = "") -> str:
+            return f"{A.CYN}[{k}]{A.RST}{text}"
 
         if s.notify and time.monotonic() < s.notify_until:
-            bx(f" {A.GRN}{A.BOLD}{s.notify}{A.RST}")
-        elif s.finished:
-            sort_hint = f"sort:{A.BOLD}{self.sort}{A.RST}"
-            page_hint = f"{self.offset + 1}-{min(self.offset + vis, total_results)}/{total_results}"
-            ft = (
-                f" {A.CYN}[S]{A.RST} {sort_hint}  "
-                f"{A.CYN}[E]{A.RST} Export  "
-                f"{A.CYN}[A]{A.RST} ExportAll  "
-                f"{A.CYN}[C]{A.RST} Configs  "
-                f"{A.CYN}[D]{A.RST} Domains  "
-                f"{A.CYN}[H]{A.RST} Help  "
-                f"{A.CYN}[J/K]{A.RST}"
-            )
-            ft2 = (
-                f" Scroll  {A.CYN}[N/P]{A.RST} Page ({page_hint})  "
-                f"{A.CYN}[B]{A.RST} Back  "
-                f"{A.CYN}[Q]{A.RST} Quit"
-            )
-            bx(ft)
-            bx(ft2)
+            stats = f" {A.GRN}{A.BOLD}{_clean(s.notify)}{A.RST}"
+        where = f"{self.offset + 1 if page else 0}-{self.offset + len(page)}/{len(results)}"
+        if self.live:
+            foot = [f" {A.BOLD}{'Sending the alert' if s.finished else _clean(s.phase_label)}...{A.RST}",
+                    "" if s.finished else f" {A.DIM}Press Ctrl+C to stop and keep the partial results{A.RST}"]
+        elif W >= 78:
+            foot = [f" {key('S')} Sort: {A.BOLD}{self.sort}{A.RST}  {key('E')} Export  {key('A')} Export all  "
+                    f"{key('C')} Configs  {key('D')} Domains",
+                    f" {key('J/K')} Scroll  {key('N/P')} Page {where}  {key('H')} Help  {key('B')} Back  {key('Q')} Quit"]
         else:
-            bx(f" {A.DIM}{s.phase_label}...  Press Ctrl+C to stop and export partial results{A.RST}")
+            foot = [f" {key('S', 'ort')} {A.BOLD}{self.sort}{A.RST} {key('E', 'xport')} {key('A', 'll')} "
+                    f"{key('C', 'onfigs')} {key('D', 'omains')}",
+                    f" {key('J/K/N/P')} {where} {key('H', 'elp')} {key('B', 'ack')} {key('Q', 'uit')}"]
 
-        out.append(f"{A.CYN}╚{'═' * W}╝{A.RST}")
+        _draw_screen([
+            spread(f" {A.BOLD}{A.WHT}CF Config Scanner{A.RST}",
+                   f"{A.DIM}{elapsed}  |  {s.mode}  |  {state}{A.RST}"),
+            None,
+            f" {A.DIM}File:{A.RST} {name}{counts}", *sep, *progress, *sep, stats, *sep,
+            f" {A.BOLD}{'  '.join(f'{t:<{w}}' if left else f'{t:>{w}}' for t, w, left, _ in table)}{A.RST}",
+            f" {A.DIM}{'  '.join('─' * w for _, w, _, _ in table)}{A.RST}",
+            *lines, *[""] * (vis - len(lines)), None, *foot,
+        ])
 
-        _w(A.HOME)
-        _w("\n".join(out) + "\n")
-        _fl()
+    def _details(self, r: Result) -> str:
+        """Everything measured for one IP."""
+        parts = [f"Score {r.score:.1f}"]
+        if r.tcp_ms > 0:
+            parts.append(f"Ping {r.tcp_ms:.0f}ms")
+        if r.tls_ms > 0:
+            parts.append(f"Conn {r.tls_ms:.0f}ms")
+        if r.best_mbps > 0:
+            parts.append(f"Speed {r.best_mbps:.1f} MB/s")
+        if self.st.measure_jitter and r.alive:
+            parts.append(f"Jitter {r.jitter:.1f}ms  Loss {r.loss:.0f}%")
+        if self.st.probe_h2 and r.alive:
+            parts.append(f"HTTP/2 {'yes' if r.h2 else 'no'}")
+        return f" {A.DIM}{'  '.join(parts)}{A.RST}"
 
     def draw_domain_popup(self, r: Result):
         """Show domains for the selected IP."""
-        _w(A.CLR)
-        cols, rows = term_size()
-        vis = min(len(r.domains), rows - 10)
-        lines = []
-        lines.append(f"{A.CYN}╔{'═' * (cols - 2)}╗{A.RST}")
-        lines.append(draw_box_line(f" {A.BOLD}Domains for {r.ip}  ({len(r.domains)} total){A.RST}", cols))
-        ping_s = f"{r.tcp_ms:.0f}ms" if r.tcp_ms > 0 else "-"
-        conn_s = f"{r.tls_ms:.0f}ms" if r.tls_ms > 0 else "-"
-        lines.append(draw_box_line(f" {A.DIM}Score: {r.score:.1f}  |  Ping: {ping_s}  |  Conn: {conn_s}{A.RST}", cols))
-        lines.append(draw_box_sep(cols))
-        for d in r.domains[:vis]:
-            lines.append(draw_box_line(f"  {d}", cols))
-        if len(r.domains) > vis:
-            lines.append(draw_box_line(f"  {A.DIM}...and {len(r.domains) - vis} more{A.RST}", cols))
-        lines.append(draw_box_sep(cols))
-        lines.append(draw_box_line(f" {A.DIM}Press any key to go back{A.RST}", cols))
-        lines.append(draw_box_bottom(cols))
-        _w("\n".join(lines) + "\n")
-        _fl()
-        _wait_any_key()
-        _w(A.CLR)  # clear before dashboard redraws
+        _help_show_page(f"Domains for {r.ip} ({len(r.domains)})",
+                        [self._details(r), ""] + [f"  {_clean(d)}" for d in r.domains])
 
     def draw_config_popup(self, r: Result):
-        """Show all VLESS/VMess URIs for the selected IP."""
-        _w(A.CLR)
-        cols, rows = term_size()
-        lines = []
-        lines.append(f"{A.CYN}╔{'═' * (cols - 2)}╗{A.RST}")
-        lines.append(draw_box_line(f" {A.BOLD}Configs for {r.ip}  ({len(r.uris)} URIs){A.RST}", cols))
-        ping_s = f"{r.tcp_ms:.0f}ms" if r.tcp_ms > 0 else "-"
-        conn_s = f"{r.tls_ms:.0f}ms" if r.tls_ms > 0 else "-"
-        speed_s = f"{r.best_mbps:.1f} MB/s" if r.best_mbps > 0 else "-"
-        lines.append(draw_box_line(
-            f" {A.DIM}Score: {r.score:.1f}  |  Ping: {ping_s}  |  Conn: {conn_s}  |  Speed: {speed_s}{A.RST}", cols
-        ))
-        lines.append(draw_box_sep(cols))
-        if r.uris:
-            max_show = rows - 10
-            for i, uri in enumerate(r.uris[:max_show]):
-                # Truncate long URIs to fit terminal width
-                tag = f" {A.CYN}{i+1}.{A.RST} "
-                max_uri = cols - 8
-                display = uri if len(uri) <= max_uri else uri[:max_uri - 3] + "..."
-                lines.append(draw_box_line(f"{tag}{A.GRN}{display}{A.RST}", cols))
-            if len(r.uris) > max_show:
-                lines.append(draw_box_line(f"  {A.DIM}...and {len(r.uris) - max_show} more{A.RST}", cols))
-        else:
-            lines.append(draw_box_line(f"  {A.DIM}No VLESS/VMess URIs stored for this IP{A.RST}", cols))
-            lines.append(draw_box_line(f"  {A.DIM}(only available when loaded from URIs or subscriptions){A.RST}", cols))
-        lines.append(draw_box_sep(cols))
-        lines.append(draw_box_line(f" {A.DIM}Press any key to go back{A.RST}", cols))
-        lines.append(draw_box_bottom(cols))
-        _w("\n".join(lines) + "\n")
-        _fl()
-        _wait_any_key()
-        _w(A.CLR)
+        """Show the full links of the selected IP, without a box so they can be copied."""
+        start = 0
+        while True:
+            cols, rows = term_size()
+            _w(f"{A.CLR} {A.BOLD}Configs for {r.ip} ({len(r.uris)}){A.RST}\n{_clip(self._details(r), cols)}\n")
+            if not r.uris:
+                _w(f"\n {A.DIM}No links for this IP: the input had only addresses.{A.RST}\n")
+            room = rows - 5
+            end = start
+            while end < len(r.uris):
+                uri = _clean(r.uris[end])
+                room -= 2 + _vl(uri) // cols
+                if room < 0 and end > start:
+                    break
+                end += 1
+                _w(f"{A.CYN}{end}.{A.RST}\n{A.GRN}{uri}{A.RST}\n")
+            more = end < len(r.uris)
+            _w(f"\n {A.DIM}" + ("[N] Next  " if more else "") + f"[B] Back{A.RST}")
+            _fl()
+            key = _wait_key()
+            if key in ("b", "esc", "q", "ctrl-c") or (key and not more):
+                return
+            if key:
+                start = end
 
     def draw_help_popup(self):
-        """Show keybinding help + column explanations overlay."""
-        _w(A.CLR)
-        cols, rows = term_size()
-        W = min(64, cols - 4)
-        lines = []
-        lines.append(f"  {A.CYN}{'=' * W}{A.RST}")
-        lines.append(f"  {A.BOLD}{A.WHT}  Keyboard Shortcuts{A.RST}")
-        lines.append(f"  {A.CYN}{'-' * W}{A.RST}")
-        help_items = [
-            ("S", "Cycle sort order: score / latency / speed"),
-            ("E", "Export results (CSV + top N configs)"),
-            ("A", "Export ALL configs sorted best to worst"),
-            ("C", "View VLESS/VMess URIs for an IP (enter rank #)"),
-            ("D", "View domains for an IP (enter rank #)"),
-            ("J / K", "Scroll down / up one row"),
-            ("N / P", "Page down / up"),
-            ("B", "Back to main menu (new scan)"),
-            ("H", "Show this help screen"),
-            ("Q", "Quit (results auto-saved on exit)"),
-        ]
-        for key, desc in help_items:
-            lines.append(f"  {A.CYN}{key:<10}{A.RST} {desc}")
-        lines.append("")
-        lines.append(f"  {A.CYN}{'=' * W}{A.RST}")
-        lines.append(f"  {A.BOLD}{A.WHT}  Column Guide{A.RST}")
-        lines.append(f"  {A.CYN}{'-' * W}{A.RST}")
-        col_items = [
-            ("#", "Rank (sorted by current sort order)"),
-            ("IP", "Cloudflare edge IP address"),
-            ("Dom", "How many domains share this IP"),
-            ("Ping", "TCP connect time in ms (like ping)"),
-            ("Conn", "Full connection time in ms (TCP + TLS handshake)"),
-            ("R1,R2..", "Download speed per round (MB/s or KB/s)"),
-            ("Colo", "CF datacenter code (e.g. FRA, IAH, MRS)"),
-            ("Score", "Combined score (0-100, higher = better)"),
-        ]
-        for key, desc in col_items:
-            lines.append(f"  {A.CYN}{key:<10}{A.RST} {desc}")
-        lines.append("")
-        lines.append(f"  {A.DIM}Score = Conn latency (35%) + speed (50%) + TTFB (15%){A.RST}")
-        lines.append(f"  {A.DIM}'-' means not tested yet (only top IPs get speed tested){A.RST}")
-        lines.append(f"  {A.CYN}{'=' * W}{A.RST}")
-        lines.append(f"  {A.BOLD}{A.WHT}  Made By Sam - SamNet Technologies{A.RST}")
-        lines.append(f"  {A.DIM}  https://github.com/SamNet-dev/cfray{A.RST}")
-        lines.append(f"  {A.CYN}{'=' * W}{A.RST}")
-        lines.append(f"  {A.DIM}Press any key to go back{A.RST}")
+        """Show keybinding help + column explanations."""
+        def rows(items):
+            return [f"  {A.CYN}{k:<9}{A.RST} {text}" for k, text in items]
 
-        _w("\n".join(lines) + "\n")
-        _fl()
-        _wait_any_key()
-        _w(A.CLR)  # clear before dashboard redraws
+        _help_show_page("Dashboard help", [
+            f" {A.BOLD}Keys{A.RST}",
+            *rows([
+                ("S", "Change the order: score / latency / speed"),
+                ("E", f"Export again (CSV and top {self.st.top or 'all'} configs)"),
+                ("A", "Export all working configs, best first"),
+                ("C", "Show the links of an IP (asks for its #)"),
+                ("D", "Show the domains of an IP (asks for its #)"),
+                ("J / K", "Scroll down / up, also the arrow keys"),
+                ("N / P", "Page down / up, also PgDn / PgUp"),
+                ("Home/End", "First / last result"),
+                ("B", "Back to the main menu"),
+                ("Q", "Quit (results are already saved)"),
+            ]),
+            "",
+            f" {A.BOLD}Columns{A.RST}",
+            *rows([
+                ("#", "Rank in the current order"),
+                ("IP", "Cloudflare address, with the port if not 443"),
+                ("Dom", "Configs that use this IP"),
+                ("Ping", "TCP connect time in ms"),
+                ("Conn", "TCP connect + TLS handshake in ms"),
+                ("R1, R2..", "Download speed per round (MB/s, K = KB/s)"),
+                ("Best", "Best round, in a narrow window"),
+                ("Colo", "Cloudflare data centre, e.g. FRA"),
+                ("Score", "Higher is better"),
+            ]),
+            "",
+            f" {A.DIM}Score = connection 35% + speed 50% + first byte 15%{A.RST}",
+            f" {A.DIM}'-' = not measured (only the best IPs get a speed test){A.RST}",
+            "",
+            f" {A.DIM}Made by Sam, SamNet Technologies{A.RST}",
+            f" {A.DIM}https://github.com/SamNet-dev/cfray{A.RST}",
+        ])
 
     def handle(self, key: str) -> Optional[str]:
         sorts = ["score", "latency", "speed"]
         if key == "s":
-            idx = sorts.index(self.sort) if self.sort in sorts else 0
-            self.sort = sorts[(idx + 1) % len(sorts)]
-        elif key in ("j", "down"):
-            self.offset = min(self.offset + 1, max(0, len(sorted_all(self.st, self.sort)) - 3))
-        elif key in ("k", "up"):
-            self.offset = max(0, self.offset - 1)
-        elif key == "n":
-            # page down
-            _, rows = term_size()
-            page = max(3, rows - 18 - len(self.st.rounds))
-            self.offset = min(self.offset + page, max(0, len(sorted_all(self.st, self.sort)) - 3))
-        elif key == "p":
-            # page up
-            _, rows = term_size()
-            page = max(3, rows - 18 - len(self.st.rounds))
-            self.offset = max(0, self.offset - page)
-        elif key == "e":
-            return "export"
-        elif key == "a":
-            return "export-all"
-        elif key == "c":
-            return "configs"
-        elif key == "d":
-            return "domains"
-        elif key == "h":
-            return "help"
-        elif key == "b":
-            return "back"
-        elif key in ("q", "ctrl-c"):
-            return "quit"
-        return None
+            self.sort = sorts[(sorts.index(self.sort) + 1) % len(sorts)]
+            self.offset = 0
+        self.offset = _scroll(key, self.offset, len(self.st.res), self.vis)
+        return {"e": "export", "a": "export-all", "c": "configs", "d": "domains",
+                "h": "help", "b": "back", "esc": "back", "q": "quit", "ctrl-c": "quit"}.get(key)
 
 
 def save_csv(st: State, path: str, sort_by: str = "score"):
-    results = sorted_alive(st, sort_by)
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    with open(path, "w", newline="", encoding="utf-8", errors="replace") as f:
         w = csv.writer(f)
-        hdr = ["Rank", "IP", "Domains", "Domain_Count", "Ping_ms", "Conn_ms", "TTFB_ms"]
-        for i, rc in enumerate(st.rounds):
-            hdr.append(f"R{i + 1}_{rc.label}_MBps")
-        hdr += ["Best_MBps", "Colo", "Score", "Error"]
-        w.writerow(hdr)
-        for rank, r in enumerate(results, 1):
-            row = [
-                rank,
-                r.ip,
-                "|".join(r.domains[:5]),
-                len(r.domains),
-                f"{r.tcp_ms:.1f}" if r.tcp_ms > 0 else "",
-                f"{r.tls_ms:.1f}" if r.tls_ms > 0 else "",
-                f"{r.ttfb_ms:.1f}" if r.ttfb_ms > 0 else "",
-            ]
-            for i in range(len(st.rounds)):
-                row.append(
-                    f"{r.speeds[i]:.3f}"
-                    if i < len(r.speeds) and r.speeds[i] > 0
-                    else ""
-                )
-            row += [
-                f"{r.best_mbps:.3f}" if r.best_mbps > 0 else "",
-                r.colo,
-                f"{r.score:.1f}",
-                r.error,
-            ]
-            w.writerow(row)
+        w.writerow(["Rank", "IP", "Port", "Domains", "Domain_Count", "Ping_ms", "Conn_ms", "TTFB_ms"]
+                   + [f"R{i}_{rc.label}_MBps" for i, rc in enumerate(st.rounds, 1)]
+                   + ["Best_MBps", "Colo", "Country", "Jitter_ms", "Loss_pct", "H2", "Score", "Error"])
+        for rank, r in enumerate(sorted_alive(st, sort_by), 1):
+            speeds = (r.speeds + [0.0] * len(st.rounds))[:len(st.rounds)]
+            w.writerow(
+                [rank, r.addr or r.ip, r.port, _clean("|".join(r.domains[:5])), len(r.domains)]
+                + [f"{ms:.1f}" if ms > 0 else "" for ms in (r.tcp_ms, r.tls_ms, r.ttfb_ms)]
+                + [f"{v:.3f}" if v > 0 else "" for v in speeds + [r.best_mbps]]
+                + [r.colo, r.country]
+                + ([f"{r.jitter:.1f}", f"{r.loss:.0f}"] if st.measure_jitter else ["", ""])
+                + [("yes" if r.h2 else "no") if st.probe_h2 else "", f"{r.score:.1f}", r.error])
+
+
+def _config_lines(r: Result) -> List[str]:
+    """The links of a result; for inputs without links a line that describes it."""
+    if r.uris:
+        return r.uris
+    state = f"score={r.score:.1f}" if r.alive else "DEAD" if r.error else "NOT TESTED"
+    more = f" (+{len(r.domains) - 3} more)" if len(r.domains) > 3 else ""
+    return [_clean(f"{r.ip}  # {state} domains={', '.join(r.domains[:3])}{more}")]
+
+
+def _write_lines(path: str, lines: List[str]):
+    with open(path, "w", encoding="utf-8", errors="replace") as f:
+        f.writelines(line + "\n" for line in lines)
 
 
 def save_configs(st: State, path: str, top: int = 50, sort_by: str = "score"):
     """Save top configs. Use top=0 for ALL configs sorted best to worst."""
-    results = sorted_alive(st, sort_by)
-    has_uris = any(r.uris for r in results)
-    limit = top if top > 0 else len(results)
-    with open(path, "w", encoding="utf-8") as f:
-        n = 0
-        for r in results:
-            if n >= limit:
-                break
-            if has_uris:
-                for uri in r.uris:
-                    f.write(uri + "\n")
-                    n += 1
-                    if n >= limit:
-                        break
-            else:
-                # JSON input: write IP and domains as a reference list
-                doms = ", ".join(r.domains[:3])
-                extra = f" (+{len(r.domains) - 3} more)" if len(r.domains) > 3 else ""
-                f.write(f"{r.ip}  # score={r.score:.1f} domains={doms}{extra}\n")
-                n += 1
+    lines = [line for r in sorted_alive(st, sort_by) for line in _config_lines(r)]
+    _write_lines(path, lines[:top] if top > 0 else lines)
 
 
 def save_all_configs_sorted(st: State, path: str, sort_by: str = "score"):
-    """Save ALL raw configs (every URI) sorted by their IP's score, best to worst."""
-    results = sorted_alive(st, sort_by)
-    dead = [r for r in st.res.values() if not r.alive]
-    has_uris = any(r.uris for r in results)
-    with open(path, "w", encoding="utf-8") as f:
-        for r in results:
-            if has_uris:
-                for uri in r.uris:
-                    f.write(uri + "\n")
-            else:
-                doms = ", ".join(r.domains[:3])
-                extra = f" (+{len(r.domains) - 3} more)" if len(r.domains) > 3 else ""
-                f.write(f"{r.ip}  # score={r.score:.1f} domains={doms}{extra}\n")
-        for r in dead:
-            if has_uris:
-                for uri in r.uris:
-                    f.write(uri + "\n")
-            else:
-                doms = ", ".join(r.domains[:3])
-                f.write(f"{r.ip}  # DEAD domains={doms}\n")
-
-
-RESULTS_DIR = "results"
+    """Save ALL configs, best to worst: alive, dead, then those without an IP."""
+    lines = [line for r in sorted_all(st, sort_by) for line in _config_lines(r)]
+    lines += [c.original_uri or _clean(f"{c.address}  # NO IP ADDRESS") for c in st.unresolved]
+    _write_lines(path, lines)
 
 
 def _results_path(filename: str) -> str:
@@ -8607,894 +7896,990 @@ def _results_path(filename: str) -> str:
     return os.path.join(RESULTS_DIR, filename)
 
 
+def _export_stem(source: str) -> str:
+    """First part of the result file names. *source* may be a subscription URL or
+    "template|||address file": secrets in them must not end up in a file name."""
+    source = source.rsplit("|||", 1)[-1]
+    if "://" in source:
+        return "scan"
+    stem = os.path.splitext(os.path.basename(source))[0]
+    return re.sub(r"[^\w.-]+", "_", stem).strip("._")[:60] or "scan"
+
+
 def do_export(
     st: State, base_path: str, sort_by: str = "score", top: int = 50,
     output_csv: str = "", output_configs: str = "",
 ) -> Tuple[str, str, str]:
-    stem = os.path.basename(base_path).rsplit(".", 1)[0] if base_path else "scan"
-    csv_path = output_csv if output_csv else _results_path(stem + "_results.csv")
-    if output_configs:
-        cfg_path = output_configs
-    elif top <= 0:
-        cfg_path = _results_path(stem + "_all_sorted.txt")
-    else:
-        cfg_path = _results_path(stem + f"_top{top}.txt")
-    full_path = _results_path(stem + "_full_sorted.txt")
-    save_csv(st, csv_path, sort_by)
-    save_configs(st, cfg_path, top, sort_by)
-    save_all_configs_sorted(st, full_path, sort_by)
-    try:
-        results_alive = sorted_alive(st, sort_by)
-        with open(_results_path(stem + "_singbox.json"), "w", encoding="utf-8") as f: f.write(export_singbox_json(results_alive, top))
-        with open(_results_path(stem + "_clash.yaml"), "w", encoding="utf-8") as f: f.write(export_clash_meta_yaml(results_alive, top))
-        with open(_results_path(stem + "_telegram.txt"), "w", encoding="utf-8") as f: f.write(export_telegram_links(results_alive, top))
-    except Exception:
-        pass
-    st.saved = True
+    """Write all result files. Returns the paths of the CSV, top and full lists,
+    '' for a file that could not be written. Never raises: see st.export_errors.
+
+    If nothing is alive, files of earlier scans are left as they are."""
+    base = os.path.join(RESULTS_DIR, _export_stem(base_path))
+    alive = sorted_alive(st, sort_by)
+    st.export_errors = []
+    st.export_files = []
+
+    def save(path: str, write) -> str:
+        try:
+            if not alive and os.path.exists(path) and os.path.getsize(path) > 0:
+                return path
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            write(path)
+            st.export_files.append(path)
+            return path
+        except Exception as e:
+            _dbg(f"Export of {path} failed: {type(e).__name__}: {e}")
+            st.export_errors.append(f"{path}: {getattr(e, 'strerror', None) or e}")
+            return ""
+
+    csv_path = save(output_csv or base + "_results.csv", lambda p: save_csv(st, p, sort_by))
+    cfg_path = save(output_configs or base + (f"_top{top}.txt" if top > 0 else "_all_sorted.txt"),
+                    lambda p: save_configs(st, p, top, sort_by))
+    full_path = save(base + "_full_sorted.txt", lambda p: save_all_configs_sorted(st, p, sort_by))
+    if any(r.uris for r in alive):
+        for client, suffix, build in (
+            ("singbox", "_singbox.json", export_singbox_json),
+            ("clash", "_clash.yaml", export_clash_meta_yaml),
+        ):
+            if st.export_client in ("", client):
+                save(base + suffix, lambda p: _write_lines(p, [build(alive, top).rstrip("\n")]))
+        if st.export_tg:
+            save(base + "_telegram.txt",
+                 lambda p: _write_lines(p, [export_telegram_links(alive, top).rstrip("\n")]))
+    elif alive and (st.export_client or st.export_tg):
+        st.export_errors.append("no client profile: the input has no VLESS/VMess links")
+    st.saved = not st.export_errors
     return csv_path, cfg_path, full_path
 
 
-async def _refresh_loop(dash: Dashboard, st: State):
-    while not st.finished:
-        try:
-            dash.draw()
-        except Exception:
-            pass
-        await asyncio.sleep(0.3)
+_LOCATION_RE = re.compile(r" \[(?:[A-Z]{2} )?[A-Z]{3}\]$")
+
+
+def _tag_uri(uri: str, location: str) -> str:
+    """Append ' [DE FRA]' to the name of a config, replacing an earlier tag."""
+    def tagged(name: str) -> str:
+        return f"{_LOCATION_RE.sub('', name)} [{location}]".strip()
+
+    if uri[:8].lower() == "vmess://":
+        obj = json.loads(_b64_decode(uri[8:].partition("#")[0]).decode("utf-8", errors="replace"))
+        obj["ps"] = tagged(str(obj.get("ps") or ""))
+        return "vmess://" + base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()
+    link, _, name = uri.partition("#")
+    return f"{link}#{urllib.parse.quote(tagged(urllib.parse.unquote(name)))}"
+
+
+async def _scan_phases(st: State, workers: int, speed_workers: int, timeout: float, speed_timeout: float):
+    await phase1(st, workers, timeout)
+    alive = [r.ip for r in sorted_alive(st, "latency")]
+    if not alive:
+        return
+    if not st.skip_download:
+        if not st.rounds:
+            cut_pct = PRESETS[st.mode]["latency_cut"]
+            if len(alive) > 50:
+                st.latency_cut_n = max(1, len(alive) * cut_pct // 100)
+                alive = alive[:-st.latency_cut_n]
+                _dbg(f"=== Latency cut: removed the slowest {cut_pct}% = {st.latency_cut_n} IPs, {len(alive)} remaining ===")
+            st.rounds = build_dynamic_rounds(st.mode, len(alive))
+        rlim = CFRateLimiter()
+        for i, rc in enumerate(st.rounds, 1):
+            if i > 1:
+                calc_scores(st)
+                alive.sort(key=lambda ip: st.res[ip].score, reverse=True)
+            alive = alive[:rc.keep]
+            st.cur_round = i
+            st.phase = f"speed_r{i}"
+            st.phase_label = f"Speed R{i} ({rc.label} x {len(alive)})"
+            _dbg(f"=== Round R{i}: {rc.size}B x {len(alive)} IPs, workers={speed_workers}, timeout={speed_timeout}s, budget={rlim.BUDGET - rlim.count} left ===")
+            await phase2_round(st, rc, alive, speed_workers, speed_timeout, rlim)
+    calc_scores(st)
+    if st.geo_tag:
+        st.phase = "geo"
+        st.phase_label = "Looking up data centres"
+        wanted = [r for r in sorted_alive(st)[:st.top or None] if not r.colo]
+        st.total, st.done_count = len(wanted), 0
+
+        def locate(r: Result):
+            r.colo = fetch_geo_colo(r.addr)
+            st.done_count += 1
+
+        await _in_threads(locate, wanted, 20)
 
 
 async def run_scan(st: State, workers: int, speed_workers: int, timeout: float, speed_timeout: float):
-    """Run the scan phases with dynamic round sizing."""
-    try:
-        os.makedirs("results", exist_ok=True)
-        with open(DEBUG_LOG, "w") as f:
-            f.write(f"=== Scan started {time.strftime('%Y-%m-%d %H:%M:%S')} mode={st.mode} ===\n")
-    except Exception:
-        pass
+    """Run the scan. When its task is cancelled it stops early with partial results."""
+    _dbg(f"=== Scan started {time.strftime('%Y-%m-%d')} mode={st.mode}, {len(st.ips)} IPs ===")
     st.start_time = time.monotonic()
-
-    if not st.interrupted:
-        await phase1(st, workers, timeout)
-
-    if st.interrupted or st.alive_n == 0:
-        st.finished = True
-        calc_scores(st)
-        return
-
-    preset = PRESETS.get(st.mode, PRESETS["normal"])
-
-    alive = sorted(
-        (ip for ip, r in st.res.items() if r.alive),
-        key=lambda ip: st.res[ip].tls_ms,
-    )
-
-    cut_pct = preset.get("latency_cut", 0)
-    if cut_pct > 0 and len(alive) > 50:
-        cut_n = max(1, int(len(alive) * cut_pct / 100))
-        alive = alive[:-cut_n]
-        st.latency_cut_n = cut_n
-        _dbg(f"=== Latency cut: removed bottom {cut_pct}% = {cut_n} IPs, {len(alive)} remaining ===")
-
-    if not st.rounds:
-        st.rounds = build_dynamic_rounds(st.mode, len(alive))
-        _dbg(f"=== Dynamic rounds: {[(r.label, r.keep) for r in st.rounds]} ===")
-
-    if not st.interrupted and st.rounds:
-        rlim = CFRateLimiter()
-        cands = list(alive)
-        cdn_host = SPEED_HOST
-        cdn_path = ""  # _dl_one uses default
-
-        for i, rc in enumerate(st.rounds):
-            if st.interrupted:
-                break
-            st.cur_round = i + 1
-            st.phase = f"speed_r{i + 1}"
-            actual_count = min(rc.keep, len(cands))
-            st.phase_label = f"Speed R{i + 1} ({rc.label} x {actual_count})"
-            _dbg(f"=== Round R{i+1}: {rc.size}B x {actual_count} IPs, workers={speed_workers}, timeout={speed_timeout}s, budget={rlim.BUDGET - rlim.count} left ===")
-
-            if i > 0:
-                calc_scores(st)
-                cands = sorted(cands, key=lambda ip: st.res[ip].score, reverse=True)
-            cands = cands[: rc.keep]
-
-            await phase2_round(
-                st, rc, cands, speed_workers, speed_timeout,
-                rlim=rlim, cdn_host=cdn_host, cdn_path=cdn_path,
-            )
-            calc_scores(st)
-
-    st.finished = True
+    try:
+        await _scan_phases(st, workers, speed_workers, timeout, speed_timeout)
+    except asyncio.CancelledError:
+        st.interrupted = True
     calc_scores(st)
-    if getattr(st, "geo_tag", False):
-        for r in sorted_alive(st, "score")[:50]:
-            if not r.country:
-                _, r.country = fetch_geo_colo(r.ip)
-    if getattr(st, "notify_url", ""):
-        send_webhook_alert(st.notify_url, st)
+    if st.geo_tag:
+        for r in st.res.values():
+            if r.colo:
+                r.country = _COLO_COUNTRY.get(r.colo, "")
+                r.uris = [_tag_uri(u, f"{r.country} {r.colo}".strip()) for u in r.uris]
+    st.finished = True
+    if st.notify_url:
+        def alert(url: str):
+            ok, msg = send_webhook_alert(url, st)
+            st.notify_error = "" if ok else msg
+
+        await _in_threads(alert, [st.notify_url], 1)
 
 
 def attach_state_args(st: State, args):
-    st.use_doh = getattr(args, "doh", False)
-    st.export_client = getattr(args, "export_client", "")
-    st.notify_url = getattr(args, "notify", "")
-    st.geo_tag = getattr(args, "geo", False)
-    st.measure_jitter = getattr(args, "jitter", False)
+    st.top = args.top
+    st.skip_download = args.skip_download
+    st.use_doh = args.doh
+    st.export_client = args.export_client or ""
+    st.export_tg = args.export_tg
+    st.notify_url = args.notify or ""
+    st.geo_tag = args.geo
+    st.measure_jitter = args.jitter
+    st.probe_h2 = args.alpn_h2
 
 
 async def _tui_warp_gen(args):
-    _w(A.CLR + A.HOME + A.SHOW)
-    _w(f"\n {A.BOLD}{A.CYN}Cloudflare WARP WireGuard Generator{A.RST}\n")
-    _w(f" {A.DIM}Registering anonymous WARP client device via Cloudflare API...{A.RST}\n\n")
-    _fl()
-    loop = asyncio.get_running_loop()
-    ok, conf, err = await loop.run_in_executor(None, generate_warp_config)
-    if ok:
-        _w(f" {A.GRN}Successfully generated WARP WireGuard Config ({err}):{A.RST}\n\n")
-        print(conf)
-        os.makedirs("results", exist_ok=True)
-        out_p = os.path.join("results", "warp.conf")
-        with open(out_p, "w") as f: f.write(conf)
-        _w(f"\n {A.GRN}Saved to {out_p}{A.RST}\n")
-    else:
-        _w(f" {A.RED}Failed to generate WARP config: {err}{A.RST}\n")
-    _w(f"\n {A.DIM}Press any key to return to menu...{A.RST}\n")
-    _fl()
-    _read_key_blocking()
+    _form("WARP WireGuard Generator",
+          "Registers an anonymous WARP device with Cloudflare...")
+    ok, conf, msg = generate_warp_config()
+    if not ok:
+        _notice(f"Failed: {msg}")
+        return
+    _w(f"\n{conf}\n")  # first: saving can fail
+    path = os.path.abspath(_results_path("warp.conf"))
+    _write_private(path, conf)
+    _w(f"\n {A.GRN}Saved to {path}{A.RST}\n"
+       f" {A.DIM}{_clean(msg)}{A.RST}\n"
+       f" {A.DIM}Import the file into a WireGuard app. Keep it private: it holds your key.{A.RST}\n")
+    _pause("Press any key to go back...")
 
 
 async def _tui_serve_sub(args):
-    _w(A.CLR + A.HOME + A.SHOW)
-    _w(f"\n {A.BOLD}{A.CYN}Local HTTP Subscription Server{A.RST}\n")
-    files = find_config_files()
-    res_top = os.path.join("results", "scan_top50.txt")
-    res_full = os.path.join("results", "scan_full_sorted.txt")
-    target_f = res_top if os.path.isfile(res_top) else (res_full if os.path.isfile(res_full) else (files[0][0] if files else ""))
-    if not target_f:
-        _w(f" {A.YEL}No configs or scanned results found.{A.RST}\n")
-        time.sleep(2)
+    _form("Local Subscription Server",
+          "Serves a list of links over HTTP, for apps that take a",
+          "subscription URL.")
+    path = _find_sub_source()
+    if path:
+        _w(f"\n File: {A.GRN}{_clean(path)}{A.RST} ({len(_read_uris(path))} links)\n")
+        path = _tui_prompt_text("Enter to use it, or type another file:", path)
+    else:
+        _w(f"\n {A.YEL}No exported results or config files found here.{A.RST}\n")
+        path = _tui_prompt_text("File with links:")
+    if not path:
         return
-    _w(f" {A.GRN}Loading configs from: {target_f}{A.RST}\n")
-    with open(target_f, encoding="utf-8", errors="replace") as f:
-        uris = [l.strip() for l in f if l.strip().startswith(("vless://", "vmess://"))]
+    path = os.path.expanduser(path.strip("'\""))
+    uris = _read_uris(path)
     if not uris:
-        _w(f" {A.RED}No valid VLESS/VMess links found in {target_f}{A.RST}\n")
-        time.sleep(2)
+        _notice(f"No VLESS/VMess links in {path}")
         return
-    st = State()
-    st.res["localhost"] = Result(ip="localhost", uris=uris, alive=True)
-    st.top = len(uris)
-    port_str = _tui_prompt_text("Port [8080]: ") or "8080"
-    port = int(port_str) if port_str.isdigit() else 8080
-    loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, run_sub_server, st, port)
+    port = _tui_prompt_text("Port [8080]:", "8080")
+    if port is None:
+        return
+    if not re.match(r"[0-9]{1,5}$", port) or not 1 <= int(port) <= 65535:
+        _notice("The port must be a number from 1 to 65535.")
+        return
+    _w(f"\n Who may connect?\n   {A.CYN}1{A.RST}  Only this computer\n"
+       f"   {A.CYN}2{A.RST}  My network (LAN), for example your phone\n")
+    who = _tui_prompt_text("Choice [1]:", "1")
+    if who is None:
+        return
+    if who not in ("1", "2"):
+        _notice("Please answer 1 or 2.")
+    elif not run_sub_server(uris, int(port), who == "2"):
+        _pause("Press any key to go back...")
 
 
 async def _tui_clean_subs(args):
-    _w(A.CLR + A.HOME + A.SHOW)
-    _w(f"\n {A.BOLD}{A.CYN}Subscription Cleaner & Deduplicator{A.RST}\n")
-    _w(f" {A.DIM}Enter remote subscription URL or local file path:{A.RST}\n")
-    src = _tui_prompt_text("Source:")
-    if not src: return
-    _w(f"\n {A.DIM}Deduplicating & validating...{A.RST}\n")
-    loop = asyncio.get_running_loop()
-    tot, uniq, out_p = await loop.run_in_executor(None, clean_subscriptions, src, "")
-    if tot > 0:
-        _w(f" {A.GRN}Processed {tot} total links -> Kept {uniq} unique links!{A.RST}\n")
-        _w(f" {A.GRN}Saved clean list to: {out_p}{A.RST}\n")
-    else:
-        _w(f" {A.RED}No valid links found in source.{A.RST}\n")
-    _w(f"\n {A.DIM}Press any key to return to menu...{A.RST}\n")
+    _form("Subscription Cleaner",
+          "Removes duplicate and broken links. Takes a subscription",
+          "URL or a file.")
+    src = _tui_prompt_text("URL or file:")
+    if not src:
+        return
+    if not src.lower().startswith(("http://", "https://")):
+        src = os.path.expanduser(src.strip("'\""))
+    _w(f"\n {A.DIM}Loading...{A.RST}\n")
     _fl()
-    _read_key_blocking()
+    total, kept, path = clean_subscriptions(src, "")
+    if kept:
+        _notice(f"{total} links read, {kept} kept. Saved to {path}", A.GRN)
+    else:
+        _notice("No valid VLESS/VMess links found.")
 
 
 async def _tui_inspect(args):
-    _w(A.CLR + A.HOME + A.SHOW)
-    _w(f"\n {A.BOLD}{A.CYN}Deep Proxy Config Inspector & Validator{A.RST}\n")
-    _w(f" {A.DIM}Paste any VLESS or VMess proxy URI to inspect parameters & diagnose issues:{A.RST}\n")
-    uri = _tui_prompt_text("URI:")
-    if not uri: return
-    _w("\n")
-    ok, diag = inspect_uri(uri)
-    print(diag)
-    _w(f"\n {A.DIM}Press any key to return to menu...{A.RST}\n")
-    _fl()
-    _read_key_blocking()
+    _form("Config Inspector",
+          "Checks a VLESS/VMess link for mistakes. For a very long link",
+          "or several links give a file or a subscription URL.")
+    src = _tui_prompt_text("Link, file or URL:")
+    if not src:
+        return
+    path = os.path.expanduser(src.strip("'\""))
+    if src.lower().startswith(("http://", "https://")):
+        uris = [c.original_uri for c in fetch_sub(src)]
+    elif os.path.isfile(path):
+        uris = _read_uris(path)
+    else:
+        uris = [src]
+    if not uris:
+        _notice("No VLESS/VMess links found.")
+    elif len(uris) == 1:
+        _w(f"\n{inspect_uri(uris[0])[1]}\n")
+        _pause("Press any key to go back...")
+    else:
+        reports = [inspect_uri(uri) for uri in uris]
+        lines: List[str] = []
+        for i, (ok, text) in enumerate(reports, 1):
+            lines += [f" {A.BOLD}Link {i}{A.RST}", *text.split("\n"), ""]
+        _help_show_page(f"{len(uris)} links, {sum(ok for ok, _ in reports)} usable", lines)
 
 
-async def run_tui(args, deploy_mode=False):
-    """TUI mode: interactive startup + dashboard."""
-    enable_ansi()
+async def _tui_scan(args, method: str, value, ask_mode: bool) -> str:
+    """Load configs, scan them, show the results. Returns "quit", "failed" or ""."""
+    mode = args.mode
+    if ask_mode and not (args.rounds or args.skip_download):
+        mode = tui_pick_mode()
+        if mode is None:
+            return "quit"
+        if mode == "__back__":
+            return ""
 
-    # Determine initial input source from CLI args
-    input_method = None  # "file", "sub", or "template"
-    input_value = None
-    if deploy_mode:
-        input_method, input_value = "deploy", ""
-    if getattr(args, "sub", None):
-        input_method, input_value = "sub", args.sub
-    elif getattr(args, "template", None):
-        if getattr(args, "input", None):
-            input_method, input_value = "template", f"{args.template}|||{args.input}"
-        else:
-            print("Error: --template requires -i (address list file)")
-            return
-    elif getattr(args, "find_clean", False):
-        input_method, input_value = "find_clean", ""
-    elif getattr(args, "input", None):
-        input_method, input_value = "file", args.input
-
-    while True:  # outer loop: back returns here
-        interactive = input_method is None
-        while True:
-            if input_method is None:
-                pick = tui_pick_file()
-                if not pick:
-                    _w(A.SHOW)
-                    return
-                input_method, input_value = pick
-
-            if input_method == "pipeline":
-                await _tui_run_pipeline(args, cli_uri=input_value or "")
-                if interactive:
-                    input_method = None
-                    input_value = None
-                    continue
-                else:
-                    return
-
-            if input_method == "deploy":
-                await _tui_run_deploy(args)
-                if interactive:
-                    input_method = None
-                    input_value = None
-                    continue
-                else:
-                    return
-
-            if input_method == "worker_proxy":
-                await _tui_worker_proxy(args)
-                if interactive:
-                    input_method = None
-                    input_value = None
-                    continue
-                else:
-                    return
-
-            if input_method == "connection_manager":
-                await _tui_connection_manager(args)
-                if interactive:
-                    input_method = None
-                    input_value = None
-                    continue
-                else:
-                    return
-
-            if input_method == "warp_gen":
-                await _tui_warp_gen(args)
-                if interactive: input_method = None; input_value = None; continue
-                else: return
-
-            if input_method == "serve_sub":
-                await _tui_serve_sub(args)
-                if interactive: input_method = None; input_value = None; continue
-                else: return
-
-            if input_method == "clean_subs":
-                await _tui_clean_subs(args)
-                if interactive: input_method = None; input_value = None; continue
-                else: return
-
-            if input_method == "inspect":
-                await _tui_inspect(args)
-                if interactive: input_method = None; input_value = None; continue
-                else: return
-
-            if input_method == "find_clean":
-                result = await tui_run_clean_finder()
-                if result is None:
-                    _w(A.SHOW)
-                    return
-                if result[0] == "__back__":
-                    input_method = None
-                    input_value = None
-                    continue
-                input_method, input_value = result
-
-            mode = args.mode
-            if not getattr(args, "_mode_set", False) and interactive:
-                picked = tui_pick_mode()
-                if not picked:
-                    _w(A.SHOW)
-                    return
-                if picked == "__back__":
-                    input_method = None
-                    input_value = None
-                    continue
-                mode = picked
-            break
-
-        st = State()
-        st.mode = mode
-        st.top = args.top
-        attach_state_args(st, args)
-
-        if args.rounds:
-            st.rounds = parse_rounds_str(args.rounds)
-        elif args.skip_download:
-            st.rounds = []
-
-        # Determine display label for loading screen
-        if input_method == "sub":
-            load_label = input_value.split("/")[-1][:40] or "subscription"
-        elif input_method == "template":
-            parts = input_value.split("|||", 1)
-            load_label = os.path.basename(parts[1]) if len(parts) > 1 else "template"
-        else:
-            load_label = os.path.basename(input_value)
-
-        _w(A.CLR + A.HOME)
-        cols, _ = term_size()
-        lines = draw_menu_header(cols)
-        lines.append(draw_box_line(f" {A.BOLD}Starting scan...{A.RST}", cols))
-        lines.append(draw_box_line("", cols))
-        lines.append(draw_box_line(f" {A.CYN}>{A.RST} Loading {load_label}...", cols))
-        lines.append(draw_box_bottom(cols))
-        _w("\n".join(lines) + "\n")
-        _fl()
-
-        # Load configs based on input method
-        if input_method == "sub":
-            st.configs = fetch_sub(input_value)
-            st.input_file = input_value
-        elif input_method == "template":
-            tpl_uri, addr_path = input_value.split("|||", 1)
-            addrs = load_addresses(addr_path)
-            st.configs = generate_from_template(tpl_uri, addrs)
-            st.input_file = f"{addr_path} ({len(addrs)} addresses)"
-        else:
-            st.configs = load_input(input_value)
-            st.input_file = input_value
-
-        if not st.configs:
-            _w(A.SHOW)
-            print(f"No configs found in {st.input_file}")
-            return
-
-        _w(A.CLR + A.HOME)
-        lines = draw_menu_header(cols)
-        lines.append(draw_box_line(f" {A.BOLD}Starting scan...{A.RST}", cols))
-        lines.append(draw_box_line("", cols))
-        lines.append(draw_box_line(f" {A.GRN}OK{A.RST} Loaded {len(st.configs)} configs", cols))
-        lines.append(draw_box_line("", cols))
-        _w("\n".join(lines) + "\n")
-        _fl()
-
-        st.phase = "dns"
-        st.phase_label = "Resolving DNS"
-        try:
-            await resolve_all(st)
-        except Exception as e:
-            _w(A.SHOW + "\n")
-            print(f"DNS resolution error: {e}")
-            return
-        if not st.ips:
-            _w(A.SHOW + "\n")
-            print("No IPs resolved — check network or config addresses.")
-            return
-
-        dash = Dashboard(st)
-        refresh = asyncio.create_task(_refresh_loop(dash, st))
-
-        scan_task = asyncio.ensure_future(
-            run_scan(st, args.workers, args.speed_workers, args.timeout, args.speed_timeout)
-        )
-
-        old_sigint = signal.getsignal(signal.SIGINT)
-
-        def _sig(sig, frame):
-            st.interrupted = True
-            st.finished = True
-            scan_task.cancel()
-        signal.signal(signal.SIGINT, _sig)
-
-        try:
-            await scan_task
-        except asyncio.CancelledError:
-            st.interrupted = True
-            st.finished = True
-            calc_scores(st)
-
-        # Restore original SIGINT so Ctrl+C works in post-scan loop
-        signal.signal(signal.SIGINT, old_sigint)
-
-        if refresh:
-            refresh.cancel()
-            try:
-                await refresh
-            except asyncio.CancelledError:
-                pass
-
-        try:
-            csv_p, cfg_p, full_p = do_export(st, input_value, dash.sort, st.top)
-            st.notify = f"Saved to results/ folder"
-        except Exception as e:
-            csv_p = cfg_p = full_p = ""
-            st.notify = f"Export error: {e}"
-        st.notify_until = time.monotonic() + 5
-
-        dash.draw()
-
-        go_back = False
-        try:
-            while True:
-                key = _read_key_nb(0.1)
-                if key is None:
-                    # refresh notification timeout
-                    if st.notify and time.monotonic() >= st.notify_until:
-                        st.notify = ""
-                        dash.draw()
-                    continue
-
-                act = dash.handle(key)
-                if act == "quit":
-                    break
-                elif act == "back":
-                    # show save summary and go to main menu
-                    _w(A.CLR)
-                    save_lines = [
-                        f"  {A.CYN}{'=' * 50}{A.RST}",
-                        f"  {A.BOLD}{A.WHT}  Results saved:{A.RST}",
-                        f"  {A.CYN}{'-' * 50}{A.RST}",
-                        f"  {A.GRN}CSV:{A.RST}     {csv_p}",
-                        f"  {A.GRN}Top:{A.RST}     {cfg_p}",
-                        f"  {A.GRN}Full:{A.RST}    {full_p}",
-                        f"  {A.CYN}{'=' * 50}{A.RST}",
-                        "",
-                        f"  {A.DIM}Press any key to go to main menu...{A.RST}",
-                    ]
-                    _w("\n".join(save_lines) + "\n")
-                    _fl()
-                    _wait_any_key()
-                    go_back = True
-                    break
-                elif act == "export":
-                    try:
-                        csv_p, cfg_p, full_p = do_export(st, input_value, dash.sort, st.top)
-                        st.notify = f"Exported to results/ folder"
-                    except Exception as e:
-                        st.notify = f"Export error: {e}"
-                    st.notify_until = time.monotonic() + 4
-                elif act == "export-all":
-                    try:
-                        csv_p, cfg_p, full_p = do_export(st, input_value, dash.sort, 0)
-                        st.notify = f"Exported ALL to results/ folder"
-                    except Exception as e:
-                        st.notify = f"Export error: {e}"
-                    st.notify_until = time.monotonic() + 4
-                elif act == "configs":
-                    results = sorted_all(st, dash.sort)
-                    if results:
-                        n = _prompt_number(f"{A.CYN}Enter rank # to view configs (1-{len(results)}):{A.RST} ", len(results))
-                        if n is not None:
-                            dash.draw_config_popup(results[n - 1])
-                elif act == "domains":
-                    results = sorted_all(st, dash.sort)
-                    if results:
-                        n = _prompt_number(f"{A.CYN}Enter rank # to view domains (1-{len(results)}):{A.RST} ", len(results))
-                        if n is not None:
-                            dash.draw_domain_popup(results[n - 1])
-                elif act == "help":
-                    dash.draw_help_popup()
-                dash.draw()
-        except (KeyboardInterrupt, EOFError, OSError):
-            pass
-
-        if go_back:
-            # reset for next run — clear CLI input so file picker shows
-            args.input = None
-            args.sub = None
-            args.template = None
-            args._mode_set = False
-            input_method = None
-            input_value = None
-            continue
-
-        _w(A.SHOW + "\n")
-        _fl()
-        print(f"Results saved to {RESULTS_DIR}/ folder")
-        break
-
-
-async def run_headless(args):
-    """Headless mode (--no-tui)."""
     st = State()
-    st.input_file = args.input
-    st.mode = args.mode
+    st.mode = mode
     attach_state_args(st, args)
-
     if args.rounds:
         st.rounds = parse_rounds_str(args.rounds)
-    elif args.skip_download:
-        st.rounds = []
 
-    print(f"CF Config Scanner v{VERSION}")
-    st.configs, src = load_configs_from_args(args)
-    print(f"Loading: {src}")
-    print(f"Loaded {len(st.configs)} configs")
+    path = value[1] if method == "template" else value
+    name = _url_label(path) if method == "sub" else os.path.basename(path)
+    st.input_file = name
+    _draw_screen([f" {A.BOLD}{A.WHT}Starting scan{A.RST}", None, f" Loading {_clean(name)}..."])
+    with contextlib.redirect_stdout(io.StringIO()) as log:
+        if method == "sub":
+            st.configs = fetch_sub(path)
+        elif method == "template":
+            template, _, *found = value
+            st.configs = generate_from_template(template, found[0] if found else load_addresses(path))
+        else:
+            st.configs = load_input(path)
+    notes = [ln.strip() for ln in log.getvalue().splitlines() if ln.strip()]
     if not st.configs:
-        return
+        _notice("\n".join(notes + [f"No usable configs found in {name}"]))
+        return "failed"
+    _w(f"\n {A.GRN}OK{A.RST} Loaded {len(st.configs)} configs\n")
+    _fl()
 
-    print("Resolving DNS...")
-    await resolve_all(st)
-    print(f"  {len(st.ips)} unique IPs")
+    def _stop():
+        st.interrupted = True
+
+    await _run_live(resolve_all(st), None, _stop)
+    if st.interrupted:
+        return ""
     if not st.ips:
-        return
+        _notice("None of the addresses could be resolved. Check your connection and DNS.")
+        return "failed"
 
-    scan_task = asyncio.ensure_future(
-        run_scan(st, args.workers, args.speed_workers, args.timeout, args.speed_timeout)
-    )
-
-    old_sigint = signal.getsignal(signal.SIGINT)
-
-    def _sig(sig, frame):
-        st.interrupted = True
-        st.finished = True
-        scan_task.cancel()
-    signal.signal(signal.SIGINT, _sig)
-
+    dash = Dashboard(st)
     try:
-        await scan_task
-    except asyncio.CancelledError:
-        st.interrupted = True
+        await _run_live(run_scan(st, args.workers, args.speed_workers, args.timeout, args.speed_timeout),
+                        dash.draw, _stop)
+    except Exception as e:  # keep what was measured so far
+        _dbg(traceback.format_exc())
+        notes.append(f"Scan error: {e}")
+    if not st.finished:
         st.finished = True
         calc_scores(st)
-        print("\n  Interrupted! Exporting partial results...")
+    dash.live = False
+    if st.notify_url:
+        notes.append(f"alert not sent: {st.notify_error}" if st.notify_error else "alert sent")
 
-    signal.signal(signal.SIGINT, old_sigint)
+    saved: List[str] = []
 
-    results = sorted_alive(st, "score")
-    elapsed = _fmt_elapsed(time.monotonic() - st.start_time)
-    print(f"\nDone in {elapsed}. {st.alive_n} alive IPs.\n")
-    print(f"{'=' * 95}")
-    hdr = f"{'#':>4} {'IP':<16} {'Dom':>4} {'Ping ms':>7} {'Conn ms':>7}"
-    for i in range(len(st.rounds)):
-        hdr += f" {'R' + str(i + 1) + ' MB/s':>9}"
-    hdr += f" {'Colo':>5} {'Score':>6}"
-    print(hdr)
-    print("=" * 95)
-    for rank, r in enumerate(results[:50], 1):
-        tcp = f"{r.tcp_ms:7.1f}" if r.tcp_ms > 0 else "      -"
-        tls = f"{r.tls_ms:7.1f}" if r.tls_ms > 0 else "      -"
-        row = f"{rank:>4} {r.ip:<16} {len(r.domains):>4} {tcp} {tls}"
-        for j in range(len(st.rounds)):
-            if j < len(r.speeds) and r.speeds[j] > 0:
-                row += f" {r.speeds[j]:>9.2f}"
+    def _export(top: int):
+        do_export(st, path, dash.sort, top)
+        saved.extend(p for p in st.export_files if p not in saved)
+        done = [f"Error saving {e}" for e in st.export_errors]
+        if st.export_files:
+            done.insert(0, f"Saved to {RESULTS_DIR}/")
+        st.notify = "  |  ".join(done + notes)
+        st.notify_until = time.monotonic() + 6
+        notes.clear()
+
+    _export(st.top)
+    while True:
+        dash.draw()
+        act = dash.handle(_wait_key(st.notify_until if st.notify else 0))
+        if time.monotonic() >= st.notify_until:
+            st.notify = ""
+        if act == "quit":
+            _w(A.SHOW + "\n" + (f" Results saved to {RESULTS_DIR}/\n" if saved else ""))
+            return "quit"
+        if act == "back":
+            if saved:
+                _form("Results saved", *map(_clean, saved))
+                _pause("Press any key to go to the main menu...")
+            return ""
+        if act in ("export", "export-all"):
+            _export(st.top if act == "export" else 0)
+        elif act in ("configs", "domains"):
+            results = sorted_all(st, dash.sort)
+            n = _prompt_number(f"{A.CYN}Show the {act} of # (1-{len(results)}):{A.RST} ", len(results))
+            if n is not None:
+                (dash.draw_config_popup if act == "configs" else dash.draw_domain_popup)(results[n - 1])
+        elif act == "help":
+            dash.draw_help_popup()
+
+
+async def run_tui(args, deploy_mode=False) -> int:
+    """Interactive mode: main menu and the action given on the command line.
+
+    Returns the exit status."""
+    # asyncio.run() on Python 3.11+ swallows the first Ctrl+C at a prompt otherwise
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    enable_ansi()
+    if deploy_mode:
+        return 0 if await _tui_run_deploy(args) else 1
+
+    start: Optional[Tuple[str, object]] = None
+    if args.xray:
+        start = "pipeline", args.xray
+    elif args.find_clean:
+        start = "find_clean", ""
+    elif args.sub:
+        start = "sub", args.sub
+    elif args.template:
+        start = "template", (args.template, args.input)
+    elif args.input:
+        start = "file", args.input
+
+    tools = {
+        "pipeline": lambda uri: _tui_run_pipeline(args, uri=uri),
+        "deploy": lambda _: _tui_run_deploy(args),
+        "worker_proxy": lambda _: _tui_worker_proxy(args),
+        "connection_manager": lambda _: _tui_connection_manager(args),
+        "warp_gen": lambda _: _tui_warp_gen(args),
+        "serve_sub": lambda _: _tui_serve_sub(args),
+        "clean_subs": lambda _: _tui_clean_subs(args),
+        "inspect": lambda _: _tui_inspect(args),
+    }
+    ask_mode = not getattr(args, "_mode_set", False)
+    status = 0
+    while True:
+        from_cli = start is not None
+        try:
+            pick = start or tui_pick_file()
+        except (EOFError, OSError):  # the terminal is gone
+            return 1
+        start = None
+        if not pick:
+            return status
+        action, value = pick
+        result = ""
+        try:
+            if action == "find_clean":
+                pick = await tui_run_clean_finder(args)
+                if pick is None:
+                    continue
+                action, value = pick
+                from_cli = False
+            if action == "quit":
+                return status
+            if action in tools:
+                result = await tools[action](value)
             else:
-                row += "         -"
-        cl = f"{r.colo:>5}" if r.colo else "    -"
-        sc = f"{r.score:>6.1f}" if r.score > 0 else "     -"
-        row += f" {cl} {sc}"
-        print(row)
+                result = await _tui_scan(args, action, value, ask_mode and not from_cli)
+                ask_mode = True
+        except KeyboardInterrupt:
+            pass
+        except Exception as e:
+            _dbg(traceback.format_exc())
+            result = "failed"
+            _notice(f"{type(e).__name__}: {e}")
+        if result == "quit":
+            return status
+        status = 1 if from_cli and result == "failed" else 0
 
+
+def _signals_on(handler, names=("SIGINT", "SIGTERM", "SIGHUP")) -> dict:
+    """Install *handler*; returns the old ones. Ignored signals (nohup) stay ignored."""
+    old = {}
+    for name in names:
+        sig = getattr(signal, name, None)
+        if sig is not None and signal.getsignal(sig) != signal.SIG_IGN:
+            old[sig] = signal.signal(sig, handler)
+    return old
+
+
+async def _run_interruptible(coro, state) -> int:
+    """Await a scan that Ctrl+C, SIGTERM or SIGHUP may stop early, so that its
+    partial results can still be saved. Returns 0, or the exit code for the signal."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(coro)
+    code = 0
+
+    def stop(signum, _frame):
+        nonlocal code
+        code = 130 if signum == signal.SIGINT else 143
+        state.interrupted = True
+        loop.call_soon_threadsafe(task.cancel)
+
+    old = _signals_on(stop)
     try:
-        csv_p, cfg_p, full_p = do_export(
-            st, args.input or "scan", top=args.top,
-            output_csv=getattr(args, "output", "") or "",
-            output_configs=getattr(args, "output_configs", "") or "",
-        )
-        print(f"\nResults saved:")
-        print(f"  CSV:     {csv_p}")
-        print(f"  Configs: {cfg_p}")
-        print(f"  Full:    {full_p}")
-    except Exception as e:
-        print(f"\nError saving results: {e}")
+        await task
+    except asyncio.CancelledError:
+        pass
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+    return code
 
 
-async def run_headless_clean(args):
-    """Headless clean IP finder (--find-clean --no-tui)."""
-    scan_cfg = CLEAN_MODES.get(getattr(args, "clean_mode", "normal"), CLEAN_MODES["normal"])
+def _print_table(st: State, limit: int = 50):
+    results = sorted_alive(st)
+    width = max([15] + [len(r.ip) for r in results[:limit]])
+    hdr = f"{'#':>4} {'IP':<{width}} {'Dom':>4} {'Ping ms':>7} {'Conn ms':>7}"
+    for i in range(len(st.rounds)):
+        hdr += f" {f'R{i + 1} MB/s':>9}"
+    if st.measure_jitter:
+        hdr += f" {'Jitter':>7} {'Loss':>5}"
+    if st.probe_h2:
+        hdr += f" {'H2':>3}"
+    hdr += f" {'Colo':>6} {'Score':>6}"
+    print("=" * len(hdr))
+    print(hdr)
+    print("=" * len(hdr))
+    for rank, r in enumerate(results[:limit], 1):
+        row = f"{rank:>4} {r.ip:<{width}} {len(r.domains):>4} {r.tcp_ms:7.1f} {r.tls_ms:7.1f}"
+        for i in range(len(st.rounds)):
+            speed = r.speeds[i] if i < len(r.speeds) else 0
+            row += f" {speed:>9.2f}" if speed > 0 else f" {'-':>9}"
+        if st.measure_jitter:
+            row += f" {r.jitter:>7.1f} {r.loss:>4.0f}%"
+        if st.probe_h2:
+            row += f" {'yes' if r.h2 else 'no':>3}"
+        print(row + f" {f'{r.country} {r.colo}'.strip() or '-':>6} {r.score:>6.1f}")
+    if len(results) > limit:
+        print(f"     ...and {len(results) - limit:,} more in the CSV file")
 
+
+def _alert_failure(st: State):
+    """A scheduled scan that cannot even start must not stay silent."""
+    if st.notify_url:
+        ok, msg = send_webhook_alert(st.notify_url, st)
+        if not ok:
+            print(f"Warning: the alert was not sent: {msg}")
+
+
+async def _headless_scan(args, st: State, base: str) -> int:
+    """Resolve, scan, export and print st.configs. Returns the exit code."""
+    st.mode = args.mode
+    attach_state_args(st, args)
+    if args.rounds:
+        st.rounds = parse_rounds_str(args.rounds)
+    if not st.configs:
+        print("Error: no usable configs in the input")
+        _alert_failure(st)
+        return 1
+    print(f"Loaded {len(st.configs)} configs")
+    print("Resolving names...")
+    await resolve_all(st)
+    if not st.ips:
+        print("Error: no config has a reachable address. Check the names and your DNS.")
+        _alert_failure(st)
+        return 1
+    print("Scanning...")
+    start = time.monotonic()
+    code = await _run_interruptible(
+        run_scan(st, args.workers, args.speed_workers, args.timeout, args.speed_timeout), st)
+    # Export first: printing can fail (closed pipe), the results must not be lost
+    csv_p, cfg_p, full_p = do_export(
+        st, base, top=args.top, output_csv=args.output or "", output_configs=args.output_configs or "")
+    print(f"\n{'Interrupted' if code else 'Done'} after {_fmt_elapsed(time.monotonic() - start)}. "
+          f"{st.alive_n} of {len(st.ips)} IPs are alive.\n")
+    if st.alive_n:
+        _print_table(st)
+        print("\nResults saved:")
+        for label, path in (("CSV", csv_p), ("Configs", cfg_p), ("Full", full_p)):
+            if path:
+                print(f"  {label + ':':<8} {path}")
+        for path in st.export_files:
+            if path not in (csv_p, cfg_p, full_p):
+                print(f"  {'Client:':<8} {path}")
+    else:
+        errors = [r.error for r in st.res.values() if r.error]
+        if errors:
+            print(f"Most common error: {_clean(max(set(errors), key=errors.count))}")
+        print("Result files of earlier scans were not changed.")
+    for err in st.export_errors:
+        print(f"Error saving {err}")
+    if st.notify_error:
+        print(f"Warning: the alert was not sent: {st.notify_error}")
+    return code or (0 if st.alive_n and not st.export_errors else 1)
+
+
+async def run_headless(args) -> int:
+    """Headless mode (--no-tui). Returns the exit code."""
+    _signals_on(signal.default_int_handler, ("SIGINT",))  # Ctrl+C also while loading
+    print(f"CF Config Scanner v{VERSION}")
+    st = State()
+    st.configs, st.input_file = load_configs_from_args(args)
+    print(f"Input: {st.input_file}")
+    return await _headless_scan(args, st, args.input or "scan")
+
+
+async def run_headless_clean(args) -> int:
+    """Headless clean IP finder (--find-clean --no-tui). Returns the exit code."""
+    _signals_on(signal.default_int_handler, ("SIGINT",))
+    print(f"CF Config Scanner v{VERSION} - Clean IP Finder")
+    scan_cfg = CLEAN_MODES[args.clean_mode]
     subnets = CF_SUBNETS
-    if getattr(args, "subnets", None):
-        if os.path.isfile(args.subnets):
-            with open(args.subnets, encoding="utf-8") as f:
-                subnets = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
-        else:
-            subnets = [s.strip() for s in args.subnets.split(",") if s.strip()]
+    if args.subnets:
+        subnets, problems = load_subnets(args.subnets)
+        for problem in problems[:10]:
+            print(_clean(f"  Ignored {problem}"))
+        if len(problems) > 10:
+            print(f"  ...and {len(problems) - 10} more")
+        if not subnets:
+            print("Error: --subnets has no usable IPv4 range")
+            return 1
 
-    ports = scan_cfg.get("ports", [443])
-    print(f"CF Config Scanner v{VERSION} — Clean IP Finder")
-    print(f"Ranges: {len(subnets)}  |  Sample: {scan_cfg['sample'] or 'all'}  |  Workers: {scan_cfg['workers']}  |  Ports: {', '.join(str(p) for p in ports)}")
-
+    ports = scan_cfg["ports"]
+    workers = _cap_sockets(scan_cfg["workers"])
     ips = generate_cf_ips(subnets, scan_cfg["sample"])
-    total_probes = len(ips) * len(ports)
-    print(f"Scanning {len(ips):,} IPs × {len(ports)} port(s) = {total_probes:,} probes...")
+    print(f"Ranges: {len(subnets)}  |  IPs per /24: {scan_cfg['sample'] or 'all'}  |  "
+          f"Workers: {workers}  |  Ports: {', '.join(map(str, ports))}")
+    print(f"Scanning {len(ips):,} IPs x {len(ports)} port(s) = {len(ips) * len(ports):,} probes...")
 
     cs = CleanScanState()
     start = time.monotonic()
 
-    scan_task = asyncio.ensure_future(
-        scan_clean_ips(
-            ips, workers=scan_cfg["workers"], timeout=3.0,
-            validate=scan_cfg["validate"], cs=cs, ports=ports,
-        )
-    )
-
-    old_sigint = signal.getsignal(signal.SIGINT)
-    def _sig(sig, frame):
-        cs.interrupted = True
-        scan_task.cancel()
-    signal.signal(signal.SIGINT, _sig)
-
-    last_pct = -1
-    try:
-        while not scan_task.done():
-            pct = cs.done * 100 // max(1, cs.total)
-            if pct != last_pct and pct % 5 == 0:
-                print(f"  {pct}%  ({cs.done:,}/{cs.total:,})  found {cs.found:,} clean")
-                last_pct = pct
+    async def show_progress():
+        shown = 0
+        while True:
             await asyncio.sleep(1)
-    except (asyncio.CancelledError, Exception):
-        pass
-    finally:
-        signal.signal(signal.SIGINT, old_sigint)
+            pct = cs.done * 100 // max(1, cs.total)
+            if pct >= shown + 5:
+                shown = pct - pct % 5
+                print(f"  {pct}%  ({cs.done:,}/{cs.total:,})  found {cs.found:,} clean")
 
-    try:
-        results = await scan_task
-    except (asyncio.CancelledError, Exception):
-        results = sorted(cs.all_results or cs.results, key=lambda x: x[1])
+    progress = asyncio.ensure_future(show_progress())
+    code = await _run_interruptible(
+        scan_clean_ips(ips, workers=workers, timeout=3.0,
+                       validate=scan_cfg["validate"], cs=cs, ports=ports), cs)
+    progress.cancel()
+    results = sorted(cs.all_results, key=lambda x: x[1])
 
-    elapsed = _fmt_elapsed(time.monotonic() - start)
-    print(f"\nDone in {elapsed}. Found {len(results):,} clean IPs.\n")
-    print(f"{'='*50}")
-    print(f"{'#':>4} {'Address':<22} {'Latency':>8}")
-    print(f"{'='*50}")
-    for i, (ip, lat) in enumerate(results[:30]):
-        print(f"{i+1:>4} {ip:<22} {lat:>6.0f}ms")
-    if len(results) > 30:
-        print(f"     ...and {len(results)-30:,} more")
-
+    path = ""
+    save_error = ""
     if results:
+        path = os.path.abspath(os.path.join(RESULTS_DIR, "clean_ips.txt"))
         try:
             os.makedirs(RESULTS_DIR, exist_ok=True)
-            path = os.path.abspath(_results_path("clean_ips.txt"))
-            with open(path, "w", encoding="utf-8") as f:
-                for ip, lat in results:
-                    f.write(f"{ip}\n")
-            print(f"\nSaved {len(results):,} IPs to {path}")
-        except Exception as e:
-            print(f"\nSave error: {e}")
-            path = ""
+            _write_lines(path, [addr for addr, _ in results])
+        except OSError as e:
+            save_error = f"{path}: {e.strerror or e}"
+
+    print(f"\n{'Interrupted' if code else 'Done'} after {_fmt_elapsed(time.monotonic() - start)}. "
+          f"Found {len(results):,} clean IPs.\n")
+    if not results:
+        print("Nothing saved.")
+        return code or 1
+    print(f"{'#':>4} {'Address':<22} {'Latency':>8}")
+    print("=" * 36)
+    for i, (ip, lat) in enumerate(results[:30], 1):
+        print(f"{i:>4} {ip:<22} {lat:>6.0f}ms")
+    if len(results) > 30:
+        print(f"     ...and {len(results) - 30:,} more")
+    if save_error:
+        print(f"\nError saving {save_error}")
+        code = code or 1
     else:
-        print("\nNo clean IPs found. Nothing saved.")
-        path = ""
+        print(f"\nSaved {len(results):,} IPs to {path}")
+    if not args.template or code:
+        return code
 
-    # If --template also given, proceed to speed test
-    if getattr(args, "template", None) and results:
-        print(f"\nContinuing to speed test with template...")
-        addrs = [ip for ip, _ in results]
-        configs = generate_from_template(args.template, addrs)
-        if configs:
-            args.input = path
-            st = State()
-            st.input_file = f"clean ({len(results)} IPs)"
-            st.mode = args.mode
-            st.configs = configs
-            attach_state_args(st, args)
-            if args.rounds:
-                st.rounds = parse_rounds_str(args.rounds)
-            elif args.skip_download:
-                st.rounds = []
-            print(f"Generated {len(configs)} configs")
-            print("Resolving DNS...")
-            await resolve_all(st)
-            print(f"  {len(st.ips)} unique IPs")
-            if st.ips:
-                start2 = time.monotonic()
-                scan2 = asyncio.ensure_future(
-                    run_scan(st, args.workers, args.speed_workers, args.timeout, args.speed_timeout)
-                )
-                old2 = signal.getsignal(signal.SIGINT)
-                def _sig2(sig, frame):
-                    st.interrupted = True
-                    st.finished = True
-                    scan2.cancel()
-                signal.signal(signal.SIGINT, _sig2)
-                try:
-                    await scan2
-                except asyncio.CancelledError:
-                    st.interrupted = True
-                    st.finished = True
-                    calc_scores(st)
-                signal.signal(signal.SIGINT, old2)
-
-                alive_results = sorted_alive(st, "score")
-                elapsed2 = _fmt_elapsed(time.monotonic() - start2)
-                print(f"\nSpeed test done in {elapsed2}. {st.alive_n} alive.")
-                print(f"{'='*80}")
-                for rank, r in enumerate(alive_results[:20], 1):
-                    spd = f"{r.best_mbps:.2f}" if r.best_mbps > 0 else "    -"
-                    lat_s = f"{r.tls_ms:.0f}" if r.tls_ms > 0 else "  -"
-                    print(f"{rank:>3} {r.ip:<16} {lat_s:>6}ms  {spd:>8} MB/s  score={r.score:.1f}")
-                try:
-                    csv_p, cfg_p, full_p = do_export(st, path, top=args.top)
-                    print(f"\nSaved: {csv_p}  |  {cfg_p}  |  {full_p}")
-                except Exception as e:
-                    print(f"Export error: {e}")
+    print("\nTesting the template with these IPs...")
+    st = State()
+    st.configs = generate_from_template(args.template, [addr for addr, _ in results])
+    st.input_file = f"clean ({len(results)} IPs)"
+    return await _headless_scan(args, st, path)
 
 
-def main():
-    if hasattr(sys.stdout, "reconfigure"):
+def _watch(args) -> int:
+    """Scan again and again (--watch) until a signal stops it."""
+    print(f"Watchdog: scanning every {args.watch} seconds. Ctrl+C stops it.")
+    while True:
         try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+            code = asyncio.run(run_headless(args))
+            if code in (130, 143):
+                return code
+        except Exception as e:  # one bad cycle must not end the watchdog
+            print(f"Error in this scan: {type(e).__name__}: {e}")
+        print(f"Next scan in {args.watch} seconds.\n")
+        time.sleep(args.watch)
 
+
+def _serve_sub(args) -> int:
+    source = args.input or args.sub or _find_sub_source()
+    if not source:
+        print("Error: no configs found. Give a source with -i FILE or --sub URL.")
+        return 1
+    configs = fetch_sub(source) if source == args.sub else load_input(source)
+    uris = [c.original_uri for c in configs if c.original_uri]
+    print(f"Source: {_url_label(source) if source == args.sub else source}")
+    if not uris:
+        print("Error: no VLESS/VMess links in this source.")
+        return 1
+    return 0 if run_sub_server(uris, args.serve_sub, args.serve_lan) else 1
+
+
+def _generate_warp() -> int:
+    print("Registering an anonymous Cloudflare WARP device...")
+    ok, conf, info = generate_warp_config()
+    if not ok:
+        print(f"Error: {info}")
+        return 1
+    print(conf)
+    path = os.path.join(RESULTS_DIR, "warp.conf")
+    try:
+        _write_private(_results_path("warp.conf"), conf)
+    except OSError as e:
+        print(f"Error: cannot save {path}: {e.strerror or e}")
+        return 1
+    print(f"Saved the WARP WireGuard config to {path} ({info})")
+    return 0
+
+
+def _clean_subs(args) -> int:
+    try:
+        total, kept, path = clean_subscriptions(args.clean_subs, args.output or "")
+    except OSError as e:
+        print(f"Error: cannot write the result: {e.strerror or e}")
+        return 1
+    if not kept:
+        print("Error: no valid VLESS/VMess links in this source.")
+        return 1
+    print(f"Read {total} links, kept {kept} different ones. Saved to: {path}")
+    return 0
+
+
+def _number(kind, low, high):
+    """argparse type: a number from low to high."""
+    def parse(text: str):
+        try:
+            value = kind(text)
+        except ValueError:
+            value = None
+        if value is None or not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"'{text}' is not a number from {low} to {high}")
+        return value
+    return parse
+
+
+def _rounds_arg(text: str) -> str:
+    try:
+        parse_rounds_str(text)
+    except (ValueError, OverflowError) as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return text
+
+
+def _mode_help(name: str) -> str:
+    p = PRESETS[name]
+    rounds = " -> ".join(f"{RoundCfg(size, 0).label} x{most or 'all'}"
+                         for size, most in zip(p["round_sizes"], p["round_max"]))
+    return f"  {name:<9}  drop the slowest {p['latency_cut']}%%, then {rounds}  ({p['data']}, {p['time']})"
+
+
+def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="CF Config Scanner - test VLESS configs for latency + download speed",
+        usage="%(prog)s [options]     (--help lists them)",
+        description="CF Config Scanner - test VLESS/VMess configs for latency and download speed",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""Run with no arguments for interactive TUI.
+        epilog=f"""Run with no arguments for the interactive interface.
 
-Modes (sort by latency first, then speed-test the best):
-  quick      Cut 50%% latency, 1MB x100 -> 5MB x20     (~200 MB, ~2-3 min)
-  normal     Cut 40%% latency, 1MB x200 -> 5MB x50 -> 20MB x20  (~850 MB, ~5-10 min)
-  thorough   Cut 15%% latency, 5MB xALL -> 25MB x150 -> 100MB x50  (~8-15 GB, ~30-60 min)
+Scan modes (latency test first, then download rounds with fewer and fewer IPs):
+{_mode_help("quick")}
+{_mode_help("normal")}
+{_mode_help("thorough")}
+  With 50 alive IPs or fewer none is dropped before the first round.
 
 Examples:
-  %(prog)s                                          Interactive TUI
-  %(prog)s -i configs.txt                           TUI with file
-  %(prog)s --sub https://example.com/sub.txt        Fetch from subscription URL
-  %(prog)s --template "vless://UUID@{ip}:443?..." -i addrs.json  Generate from template
+  %(prog)s                                          Interactive interface
+  %(prog)s -i configs.txt                           Scan a file, live dashboard
+  %(prog)s --sub https://example.com/sub.txt        Scan a subscription
+  %(prog)s --template "vless://UUID@{{ip}}:443?..." -i addrs.txt  One config, many addresses
   %(prog)s -i configs.txt --mode quick              Quick scan
   %(prog)s -i configs.txt --top 0                   Export ALL sorted
-  %(prog)s -i configs.txt --no-tui -o results.csv   Headless
-  %(prog)s --find-clean --no-tui                     Find clean CF IPs (headless)
-  %(prog)s --find-clean --no-tui --template "vless://..."  Find + speed test
+  %(prog)s -i configs.txt --no-tui -o results.csv   Plain text output, for scripts
+  %(prog)s --find-clean --no-tui                    Find clean Cloudflare IPs
+  %(prog)s --find-clean --no-tui --template "vless://..."  Find, then speed test
+
+Exit codes: 0 success, 1 error or nothing found, 2 wrong options, 130 Ctrl+C.
 """,
     )
-    p.add_argument("-i", "--input", help="Input file (VLESS URIs or domains.json)")
-    p.add_argument("--sub", help="Subscription URL (fetches VLESS URIs from URL)")
-    p.add_argument("--template", help="Base VLESS URI template (use with -i address list)")
-    p.add_argument("-m", "--mode", choices=["quick", "normal", "thorough"], default="normal")
-    p.add_argument("--rounds", help='Custom rounds, e.g. "1MB:200,5MB:50,20MB:20"')
-    p.add_argument("-w", "--workers", type=int, default=LATENCY_WORKERS, help="Latency workers")
-    p.add_argument("--speed-workers", type=int, default=SPEED_WORKERS, help="Download workers")
-    p.add_argument("--timeout", type=float, default=LATENCY_TIMEOUT, help="Latency timeout (s)")
-    p.add_argument("--speed-timeout", type=float, default=SPEED_TIMEOUT, help="Download timeout (s)")
-    p.add_argument("--skip-download", action="store_true", help="Latency only")
-    p.add_argument("--top", type=int, default=50, help="Export top N configs (0 = ALL sorted best to worst)")
-    p.add_argument("--no-tui", action="store_true", help="Plain text output")
-    p.add_argument("-o", "--output", help="CSV output path (headless)")
-    p.add_argument("--output-configs", help="Save top VLESS URIs (headless)")
+    clean = {name: c["desc"].split("(", 1)[-1].rstrip(")") for name, c in CLEAN_MODES.items()}
+    port = _number(int, 1, 65535)
+    seconds = _number(float, 0.1, 3600)
+    p.add_argument("-i", "--input", metavar="FILE",
+                   help="Input file: VLESS/VMess links, base64 subscription or JSON; with --template a list of addresses")
+    p.add_argument("--sub", metavar="URL", help="Subscription URL")
+    p.add_argument("--template", metavar="URI",
+                   help="VLESS/VMess link whose address (or {ip}) is replaced by each address from -i or --find-clean")
+    p.add_argument("-m", "--mode", choices=list(PRESETS), help="Scan mode, see below (default: normal)")
+    p.add_argument("--rounds", type=_rounds_arg, metavar="LIST",
+                   help='Download rounds instead of those of --mode, e.g. "1MB:200,5MB:50,20MB:20"')
+    p.add_argument("-w", "--workers", type=_number(int, 1, 10000), default=LATENCY_WORKERS, metavar="N",
+                   help="Latency tests at the same time (default: %(default)s)")
+    p.add_argument("--speed-workers", type=_number(int, 1, 1000), default=SPEED_WORKERS, metavar="N",
+                   help="Downloads at the same time (default: %(default)s)")
+    p.add_argument("--timeout", type=seconds, default=LATENCY_TIMEOUT, metavar="SEC",
+                   help="Latency test timeout (default: %(default)s)")
+    p.add_argument("--speed-timeout", type=seconds, default=SPEED_TIMEOUT, metavar="SEC",
+                   help="Longest time for one download; a slower one is measured up to there (default: %(default)s)")
+    p.add_argument("--skip-download", action="store_true", help="Latency only, no download test")
+    p.add_argument("--top", type=_number(int, 0, 10**9), default=50, metavar="N",
+                   help="Export the best N configs, 0 = all (default: %(default)s)")
+    p.add_argument("--no-tui", action="store_true", help="Plain text output, no interaction")
+    p.add_argument("-o", "--output", metavar="FILE", help="CSV file (with --no-tui); output file of --clean-subs")
+    p.add_argument("--output-configs", metavar="FILE", help="File for the best configs (with --no-tui)")
     p.add_argument("--find-clean", action="store_true", help="Find clean Cloudflare IPs")
-    p.add_argument("--clean-mode", choices=["quick", "normal", "full", "mega"], default="normal",
-                   help="Clean IP scan scope (quick=~4K, normal=~12K, full=~1.5M, mega=~3M multi-port)")
-    p.add_argument("--subnets", help="Custom subnets file or comma-separated CIDRs")
+    p.add_argument("--clean-mode", choices=list(CLEAN_MODES),
+                   help=f"Scope of --find-clean: {'; '.join(f'{k}: {v}' for k, v in clean.items())} (default: normal)")
+    p.add_argument("--subnets", metavar="LIST",
+                   help="IP ranges for --find-clean or --xray: a file or comma-separated CIDRs")
     # Xray Proxy Testing
     p.add_argument("--xray", metavar="URI",
-                   help="VLESS/VMess URI to test through Xray-core proxy")
+                   help="Test a VLESS/VMess link through Xray-core with many IPs and fragment settings")
     p.add_argument("--xray-frag", metavar="PRESET",
                    choices=["none", "light", "medium", "heavy", "all"], default="all",
-                   help="Fragment preset (default: all)")
+                   help="Fragment preset: none, light, medium, heavy or all (default: all)")
     p.add_argument("--xray-bin", metavar="PATH",
                    help="Path to xray binary (auto-detect if not set)")
     p.add_argument("--xray-install", action="store_true",
                    help="Download and install xray-core to ~/.cfray/bin/")
-    p.add_argument("--xray-keep", type=int, default=10,
-                   help="Export top N xray results (default: 10)")
+    p.add_argument("--xray-keep", type=_number(int, 0, 10**9), default=10, metavar="N",
+                   help="Export the best N xray results, 0 = all (default: %(default)s)")
+    p.add_argument("--udp", action="store_true", help="With --xray: also test UDP through the proxy")
+    p.add_argument("--check-censorship", action="store_true",
+                   help="With --xray: also test a commonly blocked site through the proxy")
     # Deploy
     p.add_argument("--deploy", nargs="?", const="interactive", metavar="URI_OR_FILE",
-                   help="Deploy Xray server on this Linux VPS")
-    p.add_argument("--deploy-port", type=int, default=443)
-    p.add_argument("--deploy-protocol", choices=["vless", "vmess"], default="vless")
-    p.add_argument("--deploy-transport", choices=["tcp", "ws", "grpc", "h2"], default="tcp")
-    p.add_argument("--deploy-security", choices=["reality", "tls", "none"], default="reality")
-    p.add_argument("--deploy-sni", metavar="DOMAIN")
-    p.add_argument("--deploy-cert", metavar="PATH")
-    p.add_argument("--deploy-key", metavar="PATH")
-    p.add_argument("--deploy-ip", metavar="IP")
+                   help="Deploy an Xray server on this Linux VPS. Without a value or --deploy-* option it asks")
+    p.add_argument("--deploy-port", type=port, metavar="PORT", help="Port of the server (default: 443, or that of the URI)")
+    p.add_argument("--deploy-protocol", choices=["vless", "vmess"], default="vless", help="(default: %(default)s)")
+    p.add_argument("--deploy-transport", choices=["tcp", "ws", "grpc", "xhttp"], default="tcp",
+                   help="(default: %(default)s)")
+    p.add_argument("--deploy-security", choices=["reality", "tls", "none"], default="reality",
+                   help="(default: %(default)s)")
+    p.add_argument("--deploy-sni", metavar="DOMAIN", help="Domain for TLS, or the site REALITY imitates")
+    p.add_argument("--deploy-cert", metavar="PATH", help="TLS certificate file")
+    p.add_argument("--deploy-key", metavar="PATH", help="TLS private key file")
+    p.add_argument("--deploy-ip", metavar="IP", help="Public address of this server (default: detect)")
     p.add_argument("--uninstall", action="store_true",
                    help="Remove everything cfray installed")
-    p.add_argument("--warp", action="store_true", help="Generate Cloudflare WARP WireGuard VPN config")
-    p.add_argument("--serve-sub", nargs="?", const=8080, type=int, metavar="PORT", help="Start local HTTP subscription server")
-    p.add_argument("--clean-subs", metavar="URL_OR_FILE", help="Clean & deduplicate subscription links")
-    p.add_argument("--watch", type=int, metavar="SECONDS", help="Run in daemon watchdog mode (rescan interval)")
-    p.add_argument("--notify", metavar="WEBHOOK_URL", help="Send Discord/Telegram alert on scan completion")
-    p.add_argument("--geo", action="store_true", help="Fetch Geo-IP country code and colocation tagging")
-    p.add_argument("--doh", action="store_true", help="Use Cloudflare DNS over HTTPS for resolution")
-    p.add_argument("--udp", action="store_true", help="Test UDP latency probe over Xray tunnel")
-    p.add_argument("--check-censorship", action="store_true", help="Test HTTP censorship probe over Xray tunnel")
-    p.add_argument("--export-client", choices=["singbox", "clash"], help="Auto-export Sing-box or Clash Meta client profile")
-    p.add_argument("--inspect", metavar="URI", help="Deep diagnostic check & syntax validator for proxy URI")
-    p.add_argument("--jitter", action="store_true", help="Perform multi-probe jitter & packet loss benchmark")
-    p.add_argument("--export-tg", action="store_true", help="Export clickable Telegram SOCKS5 proxy links")
-    p.add_argument("--alpn-h2", action="store_true", help="Probe HTTP/2 ALPN multiplexing capability")
-    args = p.parse_args()
+    p.add_argument("--yes", action="store_true", help="With --uninstall: do not ask for confirmation")
+    p.add_argument("--warp", action="store_true", help="Generate a WireGuard config for Cloudflare WARP")
+    p.add_argument("--serve-sub", nargs="?", const=8080, type=port, metavar="PORT",
+                   help="Serve the newest results, or -i/--sub, as a subscription on this computer (default port: 8080)")
+    p.add_argument("--serve-lan", action="store_true",
+                   help="With --serve-sub: other devices on the network can connect too")
+    p.add_argument("--clean-subs", metavar="URL_OR_FILE", help="Remove invalid and duplicate links")
+    p.add_argument("--inspect", metavar="URI", help="Explain a VLESS/VMess link and check it for mistakes")
+    p.add_argument("--watch", type=_number(int, 1, 10**7), metavar="SECONDS",
+                   help="With --no-tui: scan again after this pause, until stopped")
+    p.add_argument("--notify", metavar="WEBHOOK_URL",
+                   help="Send a summary to a Discord webhook or a Telegram bot after each scan")
+    p.add_argument("--geo", action="store_true",
+                   help="Add the Cloudflare data centre and its country to results and config names")
+    p.add_argument("--doh", action="store_true", help="Resolve names with DNS over HTTPS (1.1.1.1)")
+    p.add_argument("--jitter", action="store_true", help="Also measure jitter and connection loss")
+    p.add_argument("--alpn-h2", action="store_true", help="Also check for HTTP/2 support (5 points in the score)")
+    p.add_argument("--export-client", choices=["singbox", "clash"],
+                   help="Write only this client profile (default: both)")
+    p.add_argument("--export-tg", action="store_true", help="Also write a file with Telegram proxy links")
+    return p
 
-    args._mode_set = any(a == "-m" or a.startswith("--mode") for a in sys.argv)
+
+def _check_args(p: argparse.ArgumentParser, args) -> str:
+    """Reject options that conflict or would have no effect. Returns the action, '' = scan."""
+    given = {name for name, value in vars(args).items() if value != p.get_default(name)}
+    deploy_opts = {name for name in vars(args) if name.startswith("deploy_")}
+    if any(a.startswith("--deploy-") for a in sys.argv[1:]):
+        given.add("deploy")
+
+    def flags(names) -> str:
+        return ", ".join("--" + name.replace("_", "-") for name in sorted(names))
+
+    actions = given & {"xray_install", "uninstall", "warp", "serve_sub", "clean_subs",
+                       "inspect", "deploy", "xray", "find_clean"}
+    if len(actions) > 1:
+        p.error(f"use only one of {flags(actions)}")
+    action = next(iter(actions), "")
+
+    owner = {"udp": "xray", "check_censorship": "xray", "xray_frag": "xray", "yes": "uninstall",
+             "serve_lan": "serve_sub", "clean_mode": "find_clean"}
+    if "subnets" in given and action not in ("find_clean", "xray"):
+        p.error("--subnets needs --find-clean or --xray")
+    for name in sorted(given & set(owner)):
+        if owner[name] != action:
+            p.error(f"{flags([name])} needs {flags([owner[name]])}")
+
+    scan_opts = {"mode", "rounds", "workers", "speed_workers", "timeout", "speed_timeout",
+                 "skip_download", "top", "output", "output_configs", "notify", "geo", "doh",
+                 "jitter", "alpn_h2", "export_client", "export_tg"}
+    allowed = {
+        "": scan_opts | {"input", "sub", "template", "watch", "xray_bin", "xray_keep"},
+        "find_clean": scan_opts | {"template", "subnets"},
+        "xray": {"xray_bin", "xray_keep", "notify", "subnets", "output", "output_configs"},
+        "deploy": deploy_opts,
+        "serve_sub": {"input", "sub"},
+        "clean_subs": {"output"},
+    }.get(action, set())
+    extra = given - allowed - set(owner) - {action, "no_tui"}  # no_tui is harmless
+    if extra:
+        p.error(f"{flags(extra)} cannot be used with {flags([action])}")
+
+    if args.input and args.sub:
+        p.error("use either --input or --sub")
+    if args.rounds and args.skip_download:
+        p.error("--rounds has no effect with --skip-download")
+    if args.output and args.output == args.output_configs:
+        p.error("--output and --output-configs need different files")
+    if args.template is not None:
+        if not action and not args.input:
+            p.error("--template needs --input (a file with addresses) or --find-clean")
+        if template_error(args.template):
+            p.error(f"--template: {template_error(args.template)}")
+    if not args.no_tui:
+        if given & {"output", "output_configs", "watch"} and action != "clean_subs":
+            p.error(f"{flags(given & {'output', 'output_configs', 'watch'})} needs --no-tui")
+    elif action == "find_clean":
+        if given & scan_opts and not args.template:
+            p.error(f"{flags(given & scan_opts)} needs --template: without it no config is tested")
+    elif not action:
+        if given & {"xray_bin", "xray_keep"}:
+            p.error(f"{flags(given & {'xray_bin', 'xray_keep'})} needs --xray")
+        if not args.input and not args.sub:
+            p.error("--no-tui needs --input, --sub, --find-clean or --xray")
+    return action
+
+
+def _file_problem(args) -> str:
+    """Notice before a long scan that a file cannot be read or written."""
+    try:
+        if args.input:
+            if os.path.isdir(args.input):
+                return f"{args.input} is a folder"
+            os.stat(args.input)
+        for path in filter(None, (args.output, args.output_configs)):
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            is_new = not os.path.exists(path)
+            with open(path, "a", encoding="utf-8"):
+                pass
+            if is_new:
+                os.remove(path)
+    except (OSError, ValueError) as e:
+        return f"{getattr(e, 'filename', None) or 'file name'}: {getattr(e, 'strerror', None) or e}"
+    return ""
+
+
+def _dispatch(args, action: str) -> int:
+    if action == "xray_install":
+        path = xray_install()
+        if path:
+            print(f"Installed: {path}")
+        return 0 if path else 1
+    if action == "uninstall":
+        ok, msg = _uninstall_all(assume_yes=args.yes, interactive=_is_tty())
+        print(msg)
+        return 0 if ok else 1
+    if action == "warp":
+        return _generate_warp()
+    if action == "serve_sub":
+        return _serve_sub(args)
+    if action == "clean_subs":
+        return _clean_subs(args)
+    if action == "inspect":
+        ok, report = inspect_uri(args.inspect)
+        print(report if sys.stdout.isatty() else _ansi_re.sub("", report))
+        return 0 if ok else 1
+    if action == "deploy":
+        if sys.platform != "linux":
+            print("Error: --deploy is only supported on Linux.")
+            return 1
+        if not args._deploy_wizard:
+            return deploy_from_cli(args)
+    elif args.no_tui:
+        if action == "xray":
+            return run_headless_pipeline(args)
+        if action == "find_clean":
+            return asyncio.run(run_headless_clean(args))
+        if args.watch:
+            return _watch(args)
+        return asyncio.run(run_headless(args))
+    result = asyncio.run(run_tui(args, deploy_mode=action == "deploy"))
+    # run_tui reports a failed deployment as False
+    return int(not result) if isinstance(result, bool) else result or 0
+
+
+def main() -> int:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            # Line by line, so that a log file or pipe shows progress
+            opts = {} if stream is sys.stdin else {"encoding": "utf-8", "line_buffering": True}
+            stream.reconfigure(errors="replace", **opts)
+
+    p = _build_parser()
+    args = p.parse_args()
+    action = _check_args(p, args)
+    args._mode_set = args.mode is not None
+    args.mode = args.mode or "normal"
+    args._clean_mode_set = args.clean_mode is not None
+    args.clean_mode = args.clean_mode or "normal"
+    if action == "deploy":
+        args.deploy = args.deploy or "interactive"
+    args._deploy_wizard = (args.deploy == "interactive"
+                           and not any(a.startswith("--deploy-") for a in sys.argv[1:]))
+    if args._deploy_wizard and args.no_tui:
+        p.error("--deploy with --no-tui needs a link, a file or a --deploy-* option")
+    interactive = args._deploy_wizard or action in ("", "xray", "find_clean") and not args.no_tui
+    if interactive and not (_is_tty() and sys.stdout.isatty()):
+        p.error("this needs a terminal; use --no-tui for scripts, cron and pipes")
+    problem = _file_problem(args)
+    if problem:
+        print(f"Error: {problem}")
+        return 1
 
     # Windows: use SelectorEventLoop for compatibility with asyncio.open_connection
     if sys.platform == "win32":
-        try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-        except Exception:
-            pass
 
+    def stop(*_):
+        # A closed terminal can send several: only the first one may interrupt the clean-up
+        _signals_on(signal.SIG_IGN, ("SIGTERM", "SIGHUP"))
+        sys.exit(143)
+
+    _signals_on(stop, ("SIGTERM", "SIGHUP"))
     try:
-        if getattr(args, "xray_install", False):
-            path = xray_install()
-            if path:
-                print(f"Installed: {path}")
-            return
-        if getattr(args, "uninstall", False):
-            ok, msg = _uninstall_all()
-            print(msg)
-            return
-        if getattr(args, "warp", False):
-            print("🔄 Registering anonymous Cloudflare WARP client...")
-            ok, conf, err = generate_warp_config()
-            if ok:
-                print(conf)
-                os.makedirs("results", exist_ok=True)
-                out_p = os.path.join("results", "warp.conf")
-                with open(out_p, "w") as f: f.write(conf)
-                print(f"\n✅ Saved WARP config to {out_p} ({err})")
-            else:
-                print(f"❌ Error: {err}")
-            return
-        if getattr(args, "serve_sub", None) is not None:
-            port = args.serve_sub or 8080
-            st = State()
-            files = find_config_files()
-            res_top = os.path.join("results", "scan_top50.txt")
-            target_f = res_top if os.path.isfile(res_top) else (files[0][0] if files else "")
-            if target_f:
-                with open(target_f, encoding="utf-8", errors="replace") as f:
-                    uris = [l.strip() for l in f if l.strip().startswith(("vless://", "vmess://"))]
-                st.res["localhost"] = Result(ip="localhost", uris=uris, alive=True)
-                st.top = len(uris)
-            run_sub_server(st, port)
-            return
-        if getattr(args, "clean_subs", None):
-            tot, uniq, out_p = clean_subscriptions(args.clean_subs, "")
-            if tot > 0:
-                print(f"✅ Cleaned {tot} inputs -> Kept {uniq} unique links. Saved to: {out_p}")
-            else:
-                print(f"❌ Could not load any valid VLESS/VMess subscription links from '{args.clean_subs}'.")
-            return
-        if getattr(args, "inspect", None):
-            ok, diag = inspect_uri(args.inspect)
-            print(diag)
-            return
-        if getattr(args, "deploy", None):
-            if sys.platform != "linux":
-                print("Error: --deploy is only supported on Linux.")
-                return
-            asyncio.run(run_tui(args, deploy_mode=True))
-            return
-        if getattr(args, "find_clean", False) and args.no_tui:
-            asyncio.run(run_headless_clean(args))
-        elif args.no_tui:
-            if not args.input and not args.sub and not args.template:
-                p.error("--input, --sub, or --template is required in --no-tui mode")
-            if getattr(args, "watch", None) and args.watch > 0:
-                print(f"⏱️ Watchdog Daemon running: re-scanning every {args.watch}s...")
-                while True:
-                    asyncio.run(run_headless(args))
-                    time.sleep(args.watch)
-            else:
-                asyncio.run(run_headless(args))
-        else:
-            asyncio.run(run_tui(args))
+        return _dispatch(args, action)
     except KeyboardInterrupt:
-        pass
+        print("\nInterrupted.")
+        return 130
+    except BrokenPipeError:
+        # The reader (head, less) is gone; keep Python from failing again at exit
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
     finally:
-        _w(A.SHOW + "\n")
-        _fl()
+        if interactive:
+            _w(A.SHOW + "\n")
+            _fl()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
